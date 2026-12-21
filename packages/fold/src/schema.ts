@@ -3,16 +3,17 @@ import { z } from "zod";
 export type JsonPrimitive = boolean | number | string | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
 
-export const jsonValueSchema: z.ZodType<JsonValue> = z.lazy(() =>
-  z.union([
-    z.string(),
-    z.number().finite(),
-    z.boolean(),
-    z.null(),
-    z.array(jsonValueSchema),
-    z.record(jsonValueSchema),
-  ]),
-);
+// Construct the recursive union once and resolve it lazily so its array and
+// record branches can refer back to jsonValueSchema.
+export const jsonValueSchema: z.ZodType<JsonValue> = z.lazy(() => jsonValueUnion);
+const jsonValueUnion = z.union([
+  z.string(),
+  z.number().finite(),
+  z.boolean(),
+  z.null(),
+  z.array(jsonValueSchema),
+  z.record(jsonValueSchema),
+]);
 
 export const basisSchema = z.enum(["authored", "observed", "estimated", "derived"]);
 
