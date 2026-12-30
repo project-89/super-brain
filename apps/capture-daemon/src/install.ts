@@ -35,8 +35,6 @@ const CLAUDE_EVENTS = [
   "CwdChanged",
   "FileChanged",
   "DirectoryAdded",
-  "WorktreeCreate",
-  "WorktreeRemove",
   "PreCompact",
   "PostCompact",
   "PreModelSwitch",
@@ -130,6 +128,23 @@ export function mergedHookSettings(
     ? settings.hooks as Record<string, unknown>
     : {};
   const hooks: Record<string, unknown> = { ...existingHooks };
+  // These are VCS implementation overrides, not observational lifecycle hooks.
+  // Remove relay registrations left by older installers without removing custom handlers.
+  if (source === "claude-code") {
+    for (const event of ["WorktreeCreate", "WorktreeRemove"]) {
+      const current = existingHooks[event];
+      if (!Array.isArray(current)) continue;
+      const retained = current.flatMap((group: Record<string, unknown>) => {
+        if (!Array.isArray(group.hooks)) return [group];
+        const entries = group.hooks.filter((entry: Record<string, unknown>) =>
+          !(typeof entry.command === "string" &&
+            (entry.command.includes("super-brain-capture") || entry.command.includes("127.0.0.1:8377/hook"))));
+        return entries.length === 0 ? [] : [{ ...group, hooks: entries }];
+      });
+      if (retained.length === 0) delete hooks[event];
+      else hooks[event] = retained;
+    }
+  }
   const events = source === "claude-code" ? CLAUDE_EVENTS : CORE_EVENTS;
   for (const event of events) {
     const current = Array.isArray(existingHooks[event]) ? existingHooks[event] as Array<Record<string, unknown>> : [];

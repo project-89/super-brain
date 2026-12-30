@@ -21,7 +21,7 @@ is observed. Known outcomes carry `outcomeEvidence` with canonical event and
 artifact references. Legacy recorded outcomes are not rewritten.
 
 The Claude installer subscribes to the full current lifecycle surface,
-including subagents, tasks, permissions, compaction, model switches, worktrees,
+including subagents, tasks, permissions, compaction, model switches,
 elicitation, configuration changes, watched high-value project files, and stop
 failures. Hook-derived file collections are emitted across numbered canonical
 pages instead of being clipped. Hooks without a richer domain mapping are still retained in the vault and emitted as canonical
@@ -121,6 +121,22 @@ printf '%s' '{"session_id":"...","summary":"Operator accepted the verified resul
 
 ## Receipt durability and authority
 
+Upgrades from the former `inbox/pending` format must stop the old daemon before
+running `super-brain-capture migrate-inbox --confirm` with the new build. Without
+`--confirm`, the command only counts pending legacy hooks. Migration preserves
+the original occurrence time and gives each legacy ID a stable `legacy-inbox:`
+receipt ID. It publishes encrypted sender receipts in bounded, synced batches,
+then archives the originals under `inbox/migrated`. Existing encrypted envelopes
+are hard-linked and normalized on replay; plaintext legacy records are encrypted
+before publication. Interrupted migrations can be rerun. Corrupt or conflicting
+records stop migration and remain available for inspection. Failed legacy inbox
+records are left untouched.
+
+The sender builds an ordering metadata index with bounded reads, then replays at
+most 50 occurrences per pass; replay pauses when the receiver has 100 pending receipts. `/health` reports the
+remaining sender queue as `sender.pendingHooks`, separately from accepted receiver
+receipts and outbound delivery jobs.
+
 Run one daemon per state directory. The relay saves a redacted, encrypted
 occurrence in `stateRoot/receipts/sender` before contacting the daemon. A 202
 acknowledgement means the receiver has durably accepted that occurrence; Git,
@@ -132,6 +148,8 @@ occurrence identity. The daemon replays pending sender files after downtime.
 Receiver processing first saves an encrypted prepared state/event batch, then
 syncs the resulting step journals, state and outbound jobs before creating a
 completion tombstone. Startup finishes prepared batches before hydrating state.
+Prepared commits retain full state metadata and only the changed session journals;
+unchanged journals stay on disk. Older full-state prepared commits remain recoverable.
 Transient failures retain ordering. Invalid payloads remain in an encrypted
 `receipts/receiver/rejected` directory for inspection. `/health` includes receipt
 pending, completed, rejected and failure counts. A relay timeout is an ambiguous
@@ -268,3 +286,5 @@ attestation.
 Set `processingStatusFile` in the capture config, or `SUPER_BRAIN_WORKER_STATUS_FILE` in its process environment, to the memory worker's sanitized `processing-status.json` publication. The default is unconfigured. `GET /processing` requires the separate `x-super-brain-operator-token`; the hook token cannot inspect this endpoint. No request-supplied path is accepted.
 
 The bridge reads at most 64 KiB through a no-follow/nonblocking regular-file descriptor and checks owner-only permissions and current UID on that same descriptor. It validates version and tenant and emits only allowlisted aggregate counts, kind counts, observed time and measured pending lag. Stopped, missing, corrupt, changed, public, symlinked, future-dated and older-than-60-second publications return explicit unavailability rather than zero counts or healthy status. No job IDs, payloads, filesystem paths, credentials or worker principal are returned.
+
+Claude `WorktreeCreate` and `WorktreeRemove` hooks are deliberately excluded: they override worktree management rather than observing it. Reinstalling hooks removes older capture relay entries from these events while preserving custom worktree handlers.

@@ -224,6 +224,79 @@ integrationDescribe("Postgres Fold store", () => {
     expect((await selected().transcriptRuns(access))).toHaveLength(3);
   });
 
+  it("survives losing its idle connections and reconnects", async () => {
+    const applicationName = `idle-loss-${randomUUID()}`;
+    const own = new PostgresFoldDatabase({ connectionString: connectionString!, schema: `idle_loss_${randomUUID().replaceAll("-", "")}`, pool: { application_name: applicationName } });
+    const outside = new Pool({ connectionString: connectionString! });
+    try {
+      const tenant = { organizationId: "idle", workspaceId: "idle" };
+      await own.appendEntries(tenant, [entry("before", 1)]);
+      // Without a pool error handler this is an uncaught exception that ends the process.
+      const lost = await outside.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1", [applicationName]);
+      expect(lost.rowCount).toBeGreaterThan(0);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(await own.readEntries(tenant)).toHaveLength(1);
+    } finally { await outside.end(); await own.close(); }
+  });
+
+  it("validates point appends with durable retries, collisions and concurrent timestamp ordering", async () => {
+    const tenant = { organizationId: `point-${workspaceId}`, workspaceId: "point" };
+    const access = { principalId: "test-user", workspaceId: tenant.workspaceId, workspaceRole: "owner" as const, spaceRoles: {} };
+    const make = (id: string, t: number) => { const value = entry(id, t); return { ...value.event, capture: { scope: { workspace: tenant.workspaceId } } }; };
+    const append = (event: ReturnType<typeof make>) => new FoldSdk(database.store(tenant, { appendPoint: { id: event.id, t: event.at.t } })).append(access, event);
+    await append(make("old", 1));
+    const result = await append(make("a", 2));
+    expect(await append(make("a", 2))).toEqual(result);
+    expect((await database.readEntries(tenant, { appendPoint: { id: "new", t: 3 } })).length).toBe(0);
+    await expect(append({ ...make("a", 2), title: "changed" })).rejects.toThrow();
+    const results = await Promise.allSettled([append(make("b", 2)), append(make("c", 2))]);
+    expect(results.some(result => result.status === "fulfilled")).toBe(true);
+    await expect(append(make("aa", 2))).rejects.toThrow();
+  });
+
+  it("bounds tree reads by scope and keeps additive validation, source ordering and retries", async () => {
+    const tenant = { organizationId: `bounded-tree-${workspaceId}`, workspaceId: "trees" };
+    const access = { principalId: "operator", workspaceId: tenant.workspaceId, workspaceRole: "owner" as const, spaceRoles: {} };
+    const context = { access, author: { kind: "human" as const, id: "operator" }, capture: { scope: { workspace: tenant.workspaceId }, identity: { principal: "operator", workspace: tenant.workspaceId } } };
+    const selection = { kinds: ["trajectory.tree-recorded"], trajectoryTaskId: "task", latestTrees: true };
+    const selected = () => new FoldSdk(database.store(tenant, selection));
+    const tree = (n: number) => ({ taskId: "task", rootNodeId: "root", nodes: [{ id: "root", kind: "observation" as const, label: "Root" }, ...Array.from({ length: n }, (_, i) => ({ id: `n${i}`, kind: "observation" as const, label: `Node ${i}` }))], edges: Array.from({ length: n }, (_, i) => ({ id: `edge${i}`, sourceId: "root", targetId: `n${i}`, label: "next" })) });
+    const stamp = (id: string, t: number) => ({ id, t, worldDate: "2026-10-16" });
+    for (let i = 0; i < 12; i++) await selected().recordTrajectoryTree(context, stamp(`tree-${i}`, i + 1), tree(i));
+    expect(await database.readEntries(tenant, selection)).toHaveLength(1);
+    expect((await selected().trajectoryTree(access, "task"))?.tree.nodes).toHaveLength(12);
+    expect((await selected().recordTrajectoryTree(context, stamp("tree-0", 1), tree(0))).event.id).toBe("tree-0");
+    await expect(selected().recordTrajectoryTree(context, stamp("shrink", 13), tree(0))).rejects.toThrow(/not additive/);
+    await expect(selected().recordTrajectoryTree(context, stamp("backdated", 0), tree(12))).rejects.toThrow(/source-ordered/);
+    // A private tree must not replace the public snapshot in a reader's result.
+    await selected().recordTrajectoryTree({ ...context, access: { ...access, spaceRoles: { private: "writer" as const } }, capture: { ...context.capture, scope: { workspace: tenant.workspaceId, space: "private" } } }, stamp("private", 14), tree(12));
+    expect(await database.readEntries(tenant, selection)).toHaveLength(2);
+    expect((await selected().trajectoryTree({ ...access, principalId: "reader", workspaceRole: "member" }, "task"))?.tree.nodes).toHaveLength(12);
+    const source = { ...entry("external", 15).event, capture: { scope: { workspace: tenant.workspaceId } } };
+    await database.appendEntries(tenant, [{ event: source, status: "canon" }]);
+    const compact = () => new FoldSdk(database.store(tenant, { trajectoryContextSourceIds: [source.id], trajectoryWrite: { taskId: "task", trajectoryId: "run" } }));
+    const input = { id: "run", taskId: "task", model: { id: "model" }, outcome: "unknown" as const,
+      manifest: { version: 1 as const, task: { version: 1 as const, taskId: "task", taskVersion: "v1" }, attempt: { version: 1 as const, attemptId: "attempt", taskId: "task", taskVersion: "v1", startRevision: { fingerprintStatus: "unavailable" as const } } },
+      steps: [{ id: "step", stepNumber: 1, role: "model_output" as const, content: "Output", context: { lineage: [{ kind: "handoff" as const, eventId: source.id }] } }],
+      assignments: { step: { kind: "mapped" as const, nodeId: "root", method: { kind: "manual" as const, id: "test" } } } };
+    await compact().recordTrajectory(context, stamp("run-event", 16), input);
+    expect(await compact().trajectoryReport(access, "task")).toEqual(await new FoldSdk(database.store(tenant)).trajectoryReport(access, "task"));
+    await expect(new FoldSdk(database.store(tenant, { trajectoryContextSourceIds: [] })).recordTrajectory(context, stamp("missing-source", 17), { ...input, id: "run-2" })).rejects.toThrow(/source is unavailable/);
+    // Evidence records must bring their arbitrary-kind source into subsequent compact reads.
+    await new FoldSdk(database.store(tenant)).recordTaskIntervention({ ...context, evidenceAuthority: { kind: "human", principalId: "operator" } }, stamp("intervention", 18), { version: 1, id: "intervention", taskId: "task", attemptId: "attempt", kind: "correction", observedAt: "2026-10-16T00:00:00Z", sourceEventId: source.id });
+    const automaticSources = new FoldSdk(database.store(tenant, { trajectoryContextSourceIds: [] }));
+    expect(await automaticSources.trajectoryReport(access, "task")).toEqual(await new FoldSdk(database.store(tenant)).trajectoryReport(access, "task"));
+    const full = new FoldSdk(database.store(tenant));
+    await full.recordTrajectoryTree(context, stamp("other-tree", 19), { ...tree(0), taskId: "other" });
+    const { manifest: _manifest, ...legacy } = input;
+    await full.recordTrajectory(context, stamp("other-run", 20), { ...legacy, id: "other-run", taskId: "other" });
+    await full.recordTaskIntervention({ ...context, evidenceAuthority: { kind: "human", principalId: "operator" } }, stamp("other-source", 21), { version: 1, id: "other-source", taskId: "task", attemptId: "attempt", kind: "correction", observedAt: "2026-10-16T00:00:00Z", sourceEventId: "other-run" });
+    // An indirectly cited legacy run still needs its original tree in the compact replay.
+    expect(await compact().trajectoryReport(access, "task")).toEqual(await full.trajectoryReport(access, "task"));
+
+
+  });
+
   it("projects retrospective verdicts consistently and prevents concurrent review forks", async () => {
     const tenant = { organizationId: `outcomes-${workspaceId}`, workspaceId: "outcomes" };
     const access = { principalId: "operator", workspaceId: tenant.workspaceId, workspaceRole: "owner" as const, spaceRoles: { private: "reader" as const } };

@@ -22,5 +22,6 @@ CMD ["node", "apps/api/dist/main.js", "serve"]
 FROM caddy:2.11.4-alpine@sha256:5f5c8640aae01df9654968d946d8f1a56c497f1dd5c5cda4cf95ab7c14d58648 AS brain
 COPY --from=build /app/apps/brain/dist /srv
 COPY deploy/Caddyfile /etc/caddy/Caddyfile
-RUN chown -R 1000:1000 /data /config
+# Caddy listens on 8443. Its low-port file capability would make exec fail under cap_drop: ALL.
+RUN setcap -r /usr/bin/caddy && chown -R 1000:1000 /data /config
 USER 1000:1000

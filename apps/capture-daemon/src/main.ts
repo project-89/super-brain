@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { HookOutbox, deliverOccurrence, receiptEncryptionKey, type HookOccurrence } from "./receipts.js";
+import { migrateLegacyInbox } from "./migrate-inbox.js";
 import { CaptureEngine } from "./capture.js";
 import {
   defaultConfigPath,
@@ -110,7 +111,9 @@ async function run(args: readonly string[]): Promise<void> {
     if (replaying) return;
     replaying = true;
     try {
-      for (const occurrence of await outbox.pending()) {
+      const capacity = Math.max(0, 100 - await server.pendingReceipts());
+      if (capacity === 0) return;
+      for (const occurrence of await outbox.pending(Math.min(50, capacity))) {
         try { await deliverOccurrence(config, outbox, occurrence); }
         catch (error) { await recordRelayFailure(config.stateRoot, occurrence.source, occurrence.endpoint, error); }
       }
@@ -135,6 +138,20 @@ async function main(): Promise<void> {
   const rawArgs = process.argv.slice(2);
   const args = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
   const command = args[0] ?? "help";
+  if (command === "migrate-inbox") {
+    const config = await readCaptureConfig(configPath(args));
+    if (args.includes("--confirm")) {
+      let online = false;
+      try { await fetch(`http://${config.bindHost}:${config.port}/health`, { signal: AbortSignal.timeout(2_000) }); online = true; } catch (error) {
+        if ((error as { cause?: { code?: string } }).cause?.code !== "ECONNREFUSED") throw new Error("Cannot verify the daemon is stopped; migration was not started");
+      }
+      if (online) throw new Error("Stop the capture daemon before migrating its legacy inbox");
+    }
+    const result = await migrateLegacyInbox(config, { confirm: args.includes("--confirm"),
+      progress: (migrated, total) => process.stderr.write(`Migrated ${migrated}/${total} legacy hooks\n`) });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return;
+  }
   if (command === "relay") {
     await relay(args);
     return;
@@ -375,7 +392,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "help") {
-    process.stdout.write("Usage: super-brain-capture <init|run|relay|checkpoint|decision|acceptance-context|reconstruct-snapshot|status|config|configure|rotate-operator-token|inspect-reasoning|install-hooks|install-hermes-hook|install-service|enable-vault-encryption|export|verify-export|prune|recover-transcripts|retry-failed|resolve-failed> [--config PATH]\n");
+    process.stdout.write("Usage: super-brain-capture <init|run|relay|checkpoint|decision|acceptance-context|reconstruct-snapshot|status|config|configure|rotate-operator-token|inspect-reasoning|install-hooks|install-hermes-hook|install-service|enable-vault-encryption|export|verify-export|prune|recover-transcripts|retry-failed|resolve-failed|migrate-inbox> [--config PATH]\n");
     return;
   }
   throw new Error(`unknown command: ${command}`);

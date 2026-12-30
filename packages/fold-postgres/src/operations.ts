@@ -1,4 +1,6 @@
 import { Pool, type PoolClient } from "pg";
+
+import { tolerateConnectionLoss } from "./pool.js";
 import { EMBEDDING_SCHEMA, postgresIdentifier, STORE_SCHEMA, TENANCY_SCHEMA, verifyPostgresSchema } from "./schema.js";
 
 export interface PostgresOperationsOptions {
@@ -23,7 +25,7 @@ export class PostgresOperations {
       idleTimeoutMillis: 5_000 });
     // Health reports errors through its returned observation, never an unhandled
     // pool error or a log containing connection configuration.
-    this.pool.on("error", () => undefined);
+    tolerateConnectionLoss(this.pool);
   }
 
   async probe(signal: AbortSignal): Promise<void> {
@@ -96,6 +98,7 @@ export async function grantPostgresRuntimePrivileges(options: PostgresRuntimeGra
   const runtime = postgresIdentifier(options.runtimeRole);
   const recovery = options.recoveryRole === undefined ? undefined : postgresIdentifier(options.recoveryRole);
   const pool = new Pool({ connectionString: options.connectionString, max: 1, connectionTimeoutMillis: 5_000, statement_timeout: 10_000 });
+  tolerateConnectionLoss(pool);
   const client = await pool.connect();
   try {
     await client.query("BEGIN");

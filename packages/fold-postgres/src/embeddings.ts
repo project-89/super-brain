@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 
 import { Pool, type PoolClient, type PoolConfig, type QueryResult, type QueryResultRow } from "pg";
 
+import { tolerateConnectionLoss } from "./pool.js";
+
 import { LocalLexicalMemoryRanker } from "@_89/fold-sdk";
 import type {
   MemoryRankingResult,
@@ -108,6 +110,7 @@ export class PostgresVectorMemoryRanker implements MemoryRanker {
     }
     if (options.provider.descriptor.id.trim().length === 0) throw new TypeError("embedding provider id is required");
     this.pool = new Pool({ connectionString: options.connectionString, connectionTimeoutMillis: 5_000, ...options.pool });
+    tolerateConnectionLoss(this.pool);
     this.schemaName = options.schema ?? "public";
     this.schema = checkedIdentifier(this.schemaName);
     this.schemaMode = checkedSchemaMode(options.schemaMode);

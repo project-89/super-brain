@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 
 import { readProcessingStatus } from "./processing-status.js";
 import { normalizeHookEvidence } from "./evidence.js";
-import { CaptureReceiptQueue, receiptEncryptionKey } from "./receipts.js";
+import { CaptureReceiptQueue, HookOutbox, receiptEncryptionKey } from "./receipts.js";
 import { CaptureEngine } from "./capture.js";
 import type { DeliverySnapshot } from "./delivery.js";
 import { DurableSpool, readHookVaultArtifact, readRelayFailureSummary } from "./storage.js";
@@ -90,6 +90,7 @@ function object(value: unknown): Record<string, unknown> {
 export class CaptureHttpServer {
   private server: Server | undefined;
   private receipts?: CaptureReceiptQueue;
+  private outbox?: HookOutbox;
   private receiptTimer?: ReturnType<typeof setInterval>;
 
   constructor(
@@ -103,7 +104,9 @@ export class CaptureHttpServer {
 
   async start(): Promise<{ readonly host: string; readonly port: number }> {
     if (this.server !== undefined) throw new Error("capture server is already running");
-    this.receipts = new CaptureReceiptQueue(this.engine, await receiptEncryptionKey(this.config));
+    const key = await receiptEncryptionKey(this.config);
+    this.receipts = new CaptureReceiptQueue(this.engine, key);
+    this.outbox = new HookOutbox(this.config.stateRoot, key);
     await this.receipts.initialize();
     this.receipts.start();
     this.receiptTimer = setInterval(() => this.receipts?.start(), 1_000);
@@ -131,14 +134,19 @@ export class CaptureHttpServer {
     await new Promise<void>((resolve, reject) => server.close((error) => error === undefined ? resolve() : reject(error)));
   }
 
+  async pendingReceipts(): Promise<number> {
+    return (await this.receipts!.snapshot()).accepted;
+  }
+
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     try {
       const url = new URL(request.url ?? "/", "http://capture.local");
       if (request.method === "GET" && url.pathname === "/health") {
-        const [spool, relayFailures, receipts] = await Promise.all([
+        const [spool, relayFailures, receipts, sender] = await Promise.all([
           this.spool.snapshot(),
           readRelayFailureSummary(this.config.stateRoot),
           this.receipts!.snapshot(),
+          this.outbox!.snapshot(),
         ]);
         send(response, 200, {
           status: "ok",
@@ -146,6 +154,7 @@ export class CaptureHttpServer {
           ...spool,
           relayFailures,
           receipts,
+          sender,
           ...(this.deliverySnapshot === undefined ? {} : { delivery: this.deliverySnapshot() }),
           policy: {
             reasoning: this.config.reasoningPolicy,

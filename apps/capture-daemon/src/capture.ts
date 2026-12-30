@@ -385,7 +385,11 @@ export class CaptureEngine {
         this.receiptArtifact = receipt.artifact;
         try {
           await this.ingestInternal(receipt.occurrence.source, receipt.occurrence.payload, receipt.authority);
-          prepared = { state: this.state, jobs: this.stagedJobs };
+          const changedSessionKeys = Object.keys(this.state.sessions).filter(key => this.state.sessions[key] !== previous.sessions[key]);
+          const changed = new Set(changedSessionKeys);
+          prepared = { state: { ...this.state, sessions: Object.fromEntries(Object.entries(this.state.sessions).map(([key, session]) => [key,
+            changed.has(key) ? session : { ...session, steps: [], stepCount: session.steps.length },
+          ])) }, jobs: this.stagedJobs, changedSessionKeys };
           await prepare(prepared);
           this.blockedReceiptId = receipt.occurrence.id;
         } catch (error) {
@@ -398,9 +402,17 @@ export class CaptureEngine {
       }
       this.blockedReceiptId = receipt.occurrence.id;
       // The prepared receipt is the durable commit record. Replaying materialization is idempotent.
-      for (const session of Object.values(prepared.state.sessions)) await this.stepStore.replace(session, session.steps);
-      await this.stateStore.save(prepared.state);
-      this.state = prepared.state;
+      const changed = prepared.changedSessionKeys === undefined ? undefined : new Set(prepared.changedSessionKeys);
+      for (const [key, session] of Object.entries(prepared.state.sessions)) {
+        if (changed === undefined || changed.has(key)) await this.stepStore.replace(session, session.steps);
+      }
+      await this.stateStore.save(prepared.state, prepared.changedSessionKeys);
+      // Unchanged journals are already durable. Preserve their live hydrated steps; startup
+      // recovery loads them from disk after finishing the prepared commit.
+      this.state = changed === undefined ? prepared.state : { ...prepared.state,
+        sessions: Object.fromEntries(Object.entries(prepared.state.sessions).map(([key, session]) => [key,
+          changed.has(key) ? session : { ...session, steps: this.state.sessions[key]?.steps ?? [] },
+        ])) };
       for (const job of prepared.jobs) await this.spool.enqueue(job);
       this.blockedReceiptId = undefined;
     }));
@@ -1237,8 +1249,14 @@ export class CaptureEngine {
   private async backfillCompletedUnits(session: CaptureSession): Promise<CaptureSession> {
     const units = closedEvaluationUnits(session);
     if (units.length === 0) return session;
-    const artifacts = await this.vault.sessionArtifacts(session.source, session.sessionId);
-    const artifactsById = new Map(artifacts.map((artifact) => [artifact.id, artifact]));
+    // Step journals already identify the only artifacts needed for this backfill. Scanning
+    // the entire historical vault per session can prevent a large installation from starting.
+    const artifactsById = new Map<string, StoredHookArtifact>();
+    for (const id of new Set(units.flatMap(unit => [unit.promptStep?.artifactId, unit.boundaryStep.artifactId]))) {
+      if (id === undefined) continue;
+      const artifact = await this.vault.sessionArtifact(session.source, session.sessionId, id);
+      if (artifact !== undefined) artifactsById.set(id, artifact);
+    }
     let completedUnitCount = session.completedUnitCount ?? 0;
     let finalizedThroughStepNumber = session.finalizedThroughStepNumber;
     for (const unit of units) {

@@ -486,6 +486,30 @@ describe("capture daemon", () => {
     expect(engine.snapshot()).toMatchObject({ activeSessions: 0, unfinishedSessions: 0 });
   });
 
+  it("backfills completed units from referenced artifacts without scanning unrelated vault history", async () => {
+    const root = await mkdtemp(join(tmpdir(), "super-brain-capture-bounded-backfill-"));
+    const current = config(root);
+    const state = new StateStore(current.stateRoot);
+    const spool = new DurableSpool(current.stateRoot);
+    const vault = new HookVault(current.vaultRoot);
+    const first = new CaptureEngine(current, state, vault, spool);
+    await first.initialize();
+    const common = { session_id: "backfill", cwd: root };
+    await first.ingest("codex", { ...common, hook_event_name: "UserPromptSubmit", prompt: "Recover this task" });
+    await first.ingest("codex", { ...common, hook_event_name: "Stop" });
+    for (const entry of await spool.entries()) await spool.complete(entry.path);
+    const saved = JSON.parse(await readFile(join(current.stateRoot, "state.json"), "utf8"));
+    delete saved.sessions["codex:backfill"].finalizedThroughStepNumber;
+    saved.sessions["codex:backfill"].completedUnitCount = 0;
+    await writeFile(join(current.stateRoot, "state.json"), JSON.stringify(saved));
+    const scan = vi.spyOn(vault, "sessionArtifacts").mockRejectedValue(new Error("unrelated vault must not be scanned"));
+    const restarted = new CaptureEngine(current, state, vault, spool);
+    await restarted.initialize();
+    expect(scan).not.toHaveBeenCalled();
+    expect((await spool.list()).some(({ job }) => job.kind === "trajectory")).toBe(true);
+    expect(restarted.snapshot().finalizedUnits).toBe(1);
+  });
+
   it("hydrates durable steps before finalizing a session after restart", async () => {
     const root = await mkdtemp(join(tmpdir(), "super-brain-capture-step-restart-"));
     const current = config(root);

@@ -86,14 +86,17 @@ try {
     await assert.rejects(runtime.query(sql), { code: '42501' });
   }
   report.checks.push('runtime-role-cannot-alter-or-bypass');
-  const command = { stamp: { id: randomUUID(), t: 200, worldDate: '2026-09-05' }, input: { id: randomUUID(), source: 'deployment-fixture', applicability: { kind: 'global' }, content: { decision: 'synthetic-only' }, tags: [] } };
+  // Memory ids must be UUIDv7.
+  const time = Date.now().toString(16).padStart(12, '0');
+  const memoryId = `${time.slice(0, 8)}-${time.slice(8)}-7${randomUUID().slice(15)}`;
+  const command = { stamp: { id: randomUUID(), t: 200, worldDate: '2026-09-05' }, input: { id: memoryId, source: 'deployment-fixture', applicability: { kind: 'global' }, content: { decision: 'synthetic-only' }, tags: [] } };
   const accepted = await http(apiA, `${route}/memories`, { method: 'POST', body: command });
   assert.equal(accepted.status, 201);
   const retried = await http(apiB, `${route}/memories`, { method: 'POST', body: command });
   assert.equal(retried.status, 201); assert.deepEqual(retried.body, accepted.body);
   report.checks.push('exact-command-retry-through-other-process');
   const event = (id, t) => ({ specVersion: '0.7', id, kind: 'deployment.observed', title: id, at: { t, worldDate: '2026-09-05' }, author: { kind: 'human', id: 'pilot-user' },
-    capture: { scope: { organization: 'pilot-org', workspace: 'workspace' }, identity: { principal: 'pilot-user', workspace: 'workspace' } },
+    capture: { scope: { workspace: 'workspace' }, identity: { principal: 'pilot-user', workspace: 'workspace' } },
     changes: [{ verb: 'create', subject: `urn:smoke:${id}`, nodeKind: 'fact', after: { observed: true }, provenance: { basis: 'authored' } }] });
   assert.equal((await http(apiA, `${route}/events`, { method: 'POST', body: { event: event('first', 100), status: 'canon' } })).status, 201);
   assert.equal((await http(apiB, `${route}/events`, { method: 'POST', body: { event: event('late', 1), status: 'canon' } })).status, 201);

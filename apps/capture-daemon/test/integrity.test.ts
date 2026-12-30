@@ -23,6 +23,44 @@ async function setup() {
 }
 const authority: HookAuthority = { kind: "local-operator", principalId: "operator:urn:sensor:test", authenticatedAt: "2026-09-01T00:00:00.000Z" };
 
+it("counts receipts without loading prepared commit bodies and retains failure counts across restart", async () => {
+  const { queue, engine, key } = await setup();
+  await queue.accept({ version: 1, id: "health-count", source: "codex", occurredAt: "2026-09-01T00:00:00.000Z", endpoint: "/hook", payload: { session_id: "health-count", hook_event_name: "SessionStart" } });
+  const process = vi.spyOn(engine, "processReceipt").mockRejectedValue(new Error("temporary failure"));
+  await queue.drain();
+  const restarted = new CaptureReceiptQueue(engine, key);
+  await restarted.initialize();
+  const readBodies = vi.spyOn(restarted, "list").mockRejectedValue(new Error("health must not load receipt bodies"));
+  expect(await restarted.snapshot()).toMatchObject({ accepted: 1, failed: 1, completed: 0 });
+  expect(readBodies).not.toHaveBeenCalled();
+  readBodies.mockRestore();
+  process.mockRestore();
+  await restarted.drain();
+  expect(await restarted.snapshot()).toMatchObject({ accepted: 0, failed: 0, completed: 1 });
+});
+
+it("preserves unrelated session journals when committing and recovering a compact receipt", async () => {
+  const { config, engine, state, vault, spool, queue, key, root } = await setup();
+  await engine.ingest("codex", { session_id: "unchanged", cwd: root, hook_event_name: "UserPromptSubmit", prompt: "Keep this session" });
+  const priorCount = (await state.load()).sessions["codex:unchanged"]!.stepCount;
+  const saved = vi.spyOn(state, "save").mockRejectedValueOnce(new Error("crash after preparation"));
+  await queue.accept({ version: 1, id: "compact", source: "codex", occurredAt: "2026-09-01T00:00:00.000Z", endpoint: "/hook",
+    payload: { session_id: "changed", cwd: root, hook_event_name: "UserPromptSubmit", prompt: "New session" } });
+  await queue.drain();
+  const receipt = (await queue.list())[0]!;
+  expect(receipt.status).toBe("prepared");
+  expect(receipt.prepared!.changedSessionKeys).toEqual(["codex:changed"]);
+  expect(receipt.prepared!.state.sessions["codex:unchanged"]).toMatchObject({ steps: [], stepCount: priorCount });
+  saved.mockRestore();
+  const restarted = new CaptureEngine(config, state, vault, spool);
+  await restarted.initialize();
+  expect((await state.load()).sessions["codex:unchanged"]!.stepCount).toBe(priorCount);
+  expect((await new CaptureReceiptQueue(restarted, key).snapshot()).completed).toBe(1);
+  await restarted.ingest("codex", { session_id: "unchanged", cwd: root, hook_event_name: "Stop" });
+  const runs = (await spool.list()).filter(({ job }) => job.kind === "trajectory");
+  expect(runs.some(({ job }) => job.kind === "trajectory" && job.input.steps.some(step => step.content === "User submitted a task prompt"))).toBe(true);
+});
+
 it("keeps failed tests and later successful lint as individual checks with unknown task acceptance", async () => {
   const { engine, state, spool, root } = await setup();
   const common = { session_id: "checks", cwd: root, turn_id: "turn-a" };
