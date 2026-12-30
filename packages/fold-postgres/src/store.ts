@@ -59,6 +59,13 @@ export interface PostgresEventSelection {
   readonly kinds?: readonly string[];
   readonly kindPrefixes?: readonly string[];
   readonly latestBySession?: boolean;
+  /** Point validation for envelope-only appends; includes ID retries and timestamp ordering. */
+  readonly appendPoint?: { readonly id: string; readonly t: number };
+  /** Current canonical tree per visibility scope, without replaying historical snapshots. */
+  readonly latestTrees?: boolean;
+  /** Trajectory validation plus exact external evidence, with compact tree history. */
+  readonly trajectoryContextSourceIds?: readonly string[];
+  readonly trajectoryWrite?: { readonly taskId: string; readonly trajectoryId: string };
   readonly trajectoryTaskId?: string;
   readonly transcriptRunId?: string;
   readonly transcriptChunkRunIds?: readonly string[];
@@ -720,6 +727,10 @@ export class PostgresFoldDatabase {
 
   /** SQL predicates shared by selected snapshots, their revision, and command CAS. */
   private selectionSql(selection: PostgresEventSelection | undefined, parameters: unknown[], column = ""): string {
+    if (selection?.trajectoryContextSourceIds !== undefined) {
+      parameters.push(selection.trajectoryContextSourceIds);
+      return ` AND (${column}kind LIKE 'trajectory.%' OR ${column}kind IN ('memory.recorded','memory.revised','memory.forgotten') OR ${column}event_id = ANY($${parameters.length}::text[]))`;
+    }
     const selectionConditions: string[] = [];
     if ((selection?.kinds?.length ?? 0) > 0) {
       parameters.push([...selection!.kinds!]);
@@ -730,6 +741,10 @@ export class PostgresFoldDatabase {
       selectionConditions.push(`${column}kind LIKE ANY($${parameters.length}::text[])`);
     }
     let sql = selectionConditions.length === 0 ? "" : ` AND (${selectionConditions.join(" OR ")})`;
+    if (selection?.appendPoint !== undefined) {
+      parameters.push(selection.appendPoint.id, selection.appendPoint.t);
+      sql += ` AND (event_id = $${parameters.length - 1} OR t = $${parameters.length})`;
+    }
     if (selection?.trajectoryTaskId !== undefined) {
       parameters.push(selection.trajectoryTaskId);
       sql += ` AND (
@@ -762,13 +777,90 @@ export class PostgresFoldDatabase {
    * head of that selection; commands committed through a selected store compare the same head.
    */
   private async readSelectionSnapshot(tenant: PostgresTenantScope, selection: PostgresEventSelection): Promise<{ readonly entries: readonly FoldLogEntry[]; readonly revision: string }> {
+    if (selection.trajectoryContextSourceIds !== undefined) {
+      // Sources are immutable. CAS covers domain transitions and explicitly requested source arrivals,
+      // without conflicting with every unrelated capture envelope written during validation.
+      const revision = await this.workspaceRevision(tenant, selection);
+      const result = await this.tenantQuery<EventRow>(tenant, `
+        WITH domain AS MATERIALIZED (
+          SELECT sequence,event,status,t,event_id,kind FROM ${this.table("fold_events")}
+          WHERE organization_id=$1 AND workspace_id=$2 AND sequence <= $3::bigint
+            AND (kind LIKE 'trajectory.%' OR kind IN ('memory.recorded','memory.revised','memory.forgotten'))
+            AND ($5::text IS NULL OR kind <> 'trajectory.tree-recorded'
+              OR event_id IN (
+                SELECT DISTINCT ON (initial.event #>> '{changes,0,after,tree,taskId}', initial.event #>> '{capture,scope,space}', initial.event #>> '{capture,scope,creator}', initial.status) initial.event_id
+                FROM ${this.table("fold_events")} initial
+                WHERE initial.organization_id=$1 AND initial.workspace_id=$2 AND initial.sequence <= $3::bigint AND initial.kind='trajectory.tree-recorded'
+                ORDER BY initial.event #>> '{changes,0,after,tree,taskId}', initial.event #>> '{capture,scope,space}', initial.event #>> '{capture,scope,creator}', initial.status, initial.t, initial.event_id
+              )
+              OR event #>> '{changes,0,after,tree,taskId}' = $5
+              OR event #>> '{changes,0,after,tree,taskId}' IN (
+                SELECT related.event #>> '{changes,0,after,trajectory,taskId}' FROM ${this.table("fold_events")} related
+                WHERE related.organization_id=$1 AND related.workspace_id=$2 AND related.sequence <= $3::bigint AND related.kind='trajectory.recorded'
+                  AND (related.event #> '{changes,0,after,trajectory,manifest}' IS NOT NULL
+                    OR related.event #>> '{changes,0,after,trajectory,id}' = $6 OR related.event_id=ANY($4::text[]))
+                UNION SELECT review.event #>> '{changes,0,after,taskId}' FROM ${this.table("fold_events")} review
+                WHERE review.organization_id=$1 AND review.workspace_id=$2 AND review.sequence <= $3::bigint AND review.kind='trajectory.outcome-recorded'
+              ))
+            AND ($5::text IS NULL OR kind <> 'trajectory.recorded'
+              OR event #>> '{changes,0,after,trajectory,id}' = $6
+              OR event #> '{changes,0,after,trajectory,manifest}' IS NOT NULL
+              OR event #>> '{changes,0,after,trajectory,id}' IN (
+                SELECT review.event #>> '{changes,0,after,trajectoryId}' FROM ${this.table("fold_events")} review
+                WHERE review.organization_id=$1 AND review.workspace_id=$2 AND review.sequence <= $3::bigint AND review.kind='trajectory.outcome-recorded'
+              ))
+        ), tree_bounds AS (
+          SELECT event_id,
+            row_number() OVER (PARTITION BY event #>> '{changes,0,after,tree,taskId}',
+              event #>> '{capture,scope,space}', event #>> '{capture,scope,creator}', status ORDER BY t,event_id) AS first_tree,
+            row_number() OVER (PARTITION BY event #>> '{changes,0,after,tree,taskId}',
+              event #>> '{capture,scope,space}', event #>> '{capture,scope,creator}', status ORDER BY t DESC,event_id DESC) AS last_tree
+          FROM domain WHERE kind='trajectory.tree-recorded'
+        ), source_ids AS (
+          SELECT unnest($4::text[]) AS id
+          UNION SELECT value #>> '{}' FROM domain,
+            LATERAL jsonb_path_query(event, '$.changes[*].after.**.acceptance.eventId') AS value
+            WHERE kind LIKE 'trajectory.%' AND kind <> 'trajectory.tree-recorded'
+          UNION SELECT event #>> '{changes,0,after,input,sourceEventId}' FROM domain WHERE kind LIKE 'trajectory.%'
+        ), selected AS (
+          SELECT event,status,t,event_id FROM domain
+          WHERE kind <> 'trajectory.tree-recorded' OR event_id IN (SELECT event_id FROM tree_bounds WHERE first_tree=1 OR last_tree=1)
+          UNION
+          SELECT event,status,t,event_id FROM ${this.table("fold_events")}
+          WHERE organization_id=$1 AND workspace_id=$2 AND sequence <= $3::bigint AND event_id IN (SELECT id FROM source_ids)
+        ) SELECT event,status FROM selected ORDER BY t,event_id
+      `, [tenant.organizationId, tenant.workspaceId, revision, selection.trajectoryContextSourceIds, selection.trajectoryWrite?.taskId ?? null, selection.trajectoryWrite?.trajectoryId ?? null]);
+      return { entries: Object.freeze(result.rows.map(row => immutable({ event: row.event as FoldLogEntry["event"], status: row.status }))), revision };
+    }
+    if (selection.latestTrees === true) {
+      if (selection.trajectoryTaskId === undefined || selection.kinds?.length !== 1 || selection.kinds[0] !== "trajectory.tree-recorded") {
+        throw new TypeError("latestTrees requires a single task and tree kind");
+      }
+      const revision = await this.workspaceRevision(tenant, selection);
+      const parameters: unknown[] = [tenant.organizationId, tenant.workspaceId, revision];
+      const filters = this.selectionSql(selection, parameters);
+      // Scope partitions are essential: a private revision must never hide a public tree.
+      // Re-read the bounded result at the pinned head, rather than accumulating old snapshots.
+      const result = await this.tenantQuery<EventRow>(tenant, `
+        SELECT event, status FROM (
+          SELECT DISTINCT ON (event #>> '{capture,scope,space}', event #>> '{capture,scope,creator}') event, status, t, event_id
+          FROM ${this.table("fold_events")}
+          WHERE organization_id=$1 AND workspace_id=$2 AND sequence <= $3::bigint AND status='canon'${filters}
+          ORDER BY event #>> '{capture,scope,space}', event #>> '{capture,scope,creator}', t DESC, event_id DESC
+        ) current_trees ORDER BY t,event_id
+      `, parameters);
+      return { entries: Object.freeze(result.rows.map(row => immutable({ event: row.event as FoldLogEntry["event"], status: row.status }))), revision };
+    }
     const key = `${tenantCacheKey(tenant)}:${JSON.stringify(selection)}`;
     const head = BigInt(await this.workspaceRevision(tenant, selection));
     let cache = this.selectionCaches.get(key);
     if (cache === undefined || cache.sequence > head) cache = { sequence: 0n, entries: [], eventIds: new Set() };
     // Backfills visit many selections; evicted snapshots rebuild from canonical rows.
-    this.selectionCaches.delete(key);
-    this.selectionCaches.set(key, cache);
+    // Point appends are unique per event, so caching them would only evict reusable selections.
+    if (selection.appendPoint === undefined) {
+      this.selectionCaches.delete(key);
+      this.selectionCaches.set(key, cache);
+    }
     while (this.selectionCaches.size > 16) this.selectionCaches.delete(this.selectionCaches.keys().next().value!);
     if (cache.sequence === head && cache.snapshot !== undefined) return { entries: cache.snapshot, revision: head.toString() };
     const parameters: unknown[] = [tenant.organizationId, tenant.workspaceId, cache.sequence.toString(), head.toString()];

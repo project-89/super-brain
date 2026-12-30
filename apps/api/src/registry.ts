@@ -306,12 +306,22 @@ export class PostgresSdkRegistry implements FoldSdkRegistry {
       readonly kinds?: readonly string[];
       readonly kindPrefixes?: readonly string[];
       readonly latestBySession?: boolean;
+      /** Point validation for envelope-only appends; includes ID retries and timestamp ordering. */
+      readonly appendPoint?: { readonly id: string; readonly t: number };
+      /** Current canonical tree per visibility scope, without replaying historical snapshots. */
+      readonly latestTrees?: boolean;
+      /** Trajectory validation plus exact external evidence, with compact tree history. */
+      readonly trajectoryContextSourceIds?: readonly string[];
+      readonly trajectoryWrite?: { readonly taskId: string; readonly trajectoryId: string };
       readonly trajectoryTaskId?: string;
       readonly transcriptRunId?: string;
       readonly transcriptChunkRunIds?: readonly string[];
     },
   ): Promise<FoldSdk> {
     await this.open();
+    // Validation snapshots are request-specific; retaining an SDK per event or evidence set
+    // would evict the reusable read models from this bounded cache.
+    if (selection?.trajectoryContextSourceIds !== undefined || selection?.appendPoint !== undefined) return new FoldSdk(this.database.store(tenant, selection));
     const key = `${tenantStorageKey(tenant)}:${JSON.stringify(selection ?? {})}`;
     let sdk = this.sdks.get(key);
     if (sdk === undefined) {

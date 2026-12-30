@@ -1984,7 +1984,11 @@ async function handleRequest(
       const body = eventAppendSchema.parse(await readJsonBody(request, maxBodyBytes));
       assertAuthenticatedAuthor(body.event, subject);
       assertGenericAppendRoute(body.event);
-      const entry = await sdk.append(access, body.event, body.status ?? "canon");
+      // These capture envelopes have no history-dependent domain transitions. Keep
+      // duplicate-ID and same-timestamp ordering validation, plus the durable CAS receipt.
+      const appendSdk = ["lifecycle", "terminal.observation", "terminal.classification"].includes(body.event.kind)
+        ? await dependencies.sdks.sdkFor(tenant, { appendPoint: { id: body.event.id, t: body.event.at.t } }) : sdk;
+      const entry = await appendSdk.append(access, body.event, body.status ?? "canon");
       sendJson(response, 201, { entry });
       return;
     }
@@ -2182,7 +2186,8 @@ async function handleRequest(
     }
     if (method === "POST") {
       const body = trajectoryTreeRecordSchema.parse(await readJsonBody(request, maxBodyBytes));
-      const result = await sdk.recordTrajectoryTree(
+      const treeSdk = await dependencies.sdks.sdkFor(tenant, { kinds: ["trajectory.tree-recorded"], trajectoryTaskId: body.tree.taskId, latestTrees: true });
+      const result = await treeSdk.recordTrajectoryTree(
         trajectoryContext(subject, access, body.spaceId, body.captureIdentity),
         body.stamp,
         body.tree,
@@ -2503,7 +2508,8 @@ async function handleRequest(
 
   if (resource === "trajectory-tasks" && resourceId !== undefined && resourceSegments.length === 3 && resourceSegments[2] === "tree") {
     if (method !== "GET") throw new ApiHttpError(405, "method_not_allowed", "Method not allowed");
-    const record = await sdk.trajectoryTree(access, resourceId);
+    const treeSdk = await dependencies.sdks.sdkFor(tenant, { kinds: ["trajectory.tree-recorded"], trajectoryTaskId: resourceId, latestTrees: true });
+    const record = await treeSdk.trajectoryTree(access, resourceId);
     if (record === undefined) throw new TrajectoryTaskUnavailableError(resourceId);
     sendJson(response, 200, { record });
     return;
@@ -2565,7 +2571,13 @@ async function handleRequest(
     if (method !== "POST") throw new ApiHttpError(405, "method_not_allowed", "Method not allowed");
     const body = trajectoryRecordSchema.parse(await readJsonBody(request, maxBodyBytes));
     const input = parsedTrajectoryInput(body.input);
-    const result = await sdk.recordTrajectory(
+    const sourceIds = new Set<string>();
+    if (input.manifest?.attempt.acceptance) sourceIds.add(input.manifest.attempt.acceptance.eventId);
+    for (const context of [input.manifest?.attempt.context, ...input.steps.map(step => step.context)]) {
+      for (const lineage of context?.lineage ?? []) sourceIds.add(lineage.eventId);
+    }
+    const trajectorySdk = await dependencies.sdks.sdkFor(tenant, { trajectoryContextSourceIds: [...sourceIds].sort(), trajectoryWrite: { taskId: input.taskId, trajectoryId: input.id } });
+    const result = await trajectorySdk.recordTrajectory(
       trajectoryContext(subject, access, body.spaceId, body.captureIdentity),
       body.stamp,
       input,

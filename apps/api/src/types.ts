@@ -97,6 +97,13 @@ export interface FoldSdkRegistry {
       readonly kinds?: readonly string[];
       readonly kindPrefixes?: readonly string[];
       readonly latestBySession?: boolean;
+      /** Point validation for envelope-only appends; includes ID retries and timestamp ordering. */
+      readonly appendPoint?: { readonly id: string; readonly t: number };
+      /** Current canonical tree per visibility scope, without replaying historical snapshots. */
+      readonly latestTrees?: boolean;
+      /** Trajectory validation plus exact external evidence, with compact tree history. */
+      readonly trajectoryContextSourceIds?: readonly string[];
+      readonly trajectoryWrite?: { readonly taskId: string; readonly trajectoryId: string };
       readonly trajectoryTaskId?: string;
       readonly transcriptRunId?: string;
       readonly transcriptChunkRunIds?: readonly string[];
