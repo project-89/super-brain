@@ -96,7 +96,7 @@ try {
   assert.equal(retried.status, 201); assert.deepEqual(retried.body, accepted.body);
   report.checks.push('exact-command-retry-through-other-process');
   const event = (id, t) => ({ specVersion: '0.7', id, kind: 'deployment.observed', title: id, at: { t, worldDate: '2026-09-05' }, author: { kind: 'human', id: 'pilot-user' },
-    capture: { scope: { organization: 'pilot-org', workspace: 'workspace' }, identity: { principal: 'pilot-user', workspace: 'workspace' } },
+    capture: { scope: { workspace: 'workspace' }, identity: { principal: 'pilot-user', workspace: 'workspace' } },
     changes: [{ verb: 'create', subject: `urn:smoke:${id}`, nodeKind: 'fact', after: { observed: true }, provenance: { basis: 'authored' } }] });
   assert.equal((await http(apiA, `${route}/events`, { method: 'POST', body: { event: event('first', 100), status: 'canon' } })).status, 201);
   assert.equal((await http(apiB, `${route}/events`, { method: 'POST', body: { event: event('late', 1), status: 'canon' } })).status, 201);
