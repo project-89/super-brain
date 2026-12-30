@@ -208,14 +208,15 @@ export class StateStore {
     }
   }
 
-  save(state: CaptureState): Promise<void> {
+  save(state: CaptureState, hydratedSessionKeys?: readonly string[]): Promise<void> {
     return withPrivateRootWrite(dirname(this.path), "capture", async () => {
+    const hydrated = hydratedSessionKeys === undefined ? undefined : new Set(hydratedSessionKeys);
     return atomicPrivateJson(this.path, {
       ...state,
       sessions: Object.fromEntries(Object.entries(state.sessions).map(([key, session]) => [key, {
         ...session,
         steps: [],
-        stepCount: session.steps.length,
+        stepCount: hydrated === undefined || hydrated.has(key) ? session.steps.length : session.stepCount ?? 0,
       }])),
     });
   
@@ -497,6 +498,17 @@ export class HookVault {
     return { id, receivedAt, eventTime, path, ...metadata };
   
     });
+  }
+
+  async sessionArtifact(source: HookSource, sessionId: string, artifactId: string): Promise<StoredHookArtifact | undefined> {
+    const artifact = await readHookVaultArtifact({ vaultRoot: this.root, source, artifactId,
+      ...(this.encryptionKey === undefined ? {} : { encryptionKey: this.encryptionKey }) });
+    if (artifact === undefined) return undefined;
+    const expected = new Set([sessionId, this.options.anonymizer?.alias("session_id", sessionId),
+      this.options.anonymizer?.alias("sessionId", sessionId), this.options.anonymizer?.alias("conversation_id", sessionId)]);
+    const observed = [artifact.payload.session_id, artifact.payload.sessionId, artifact.payload.conversation_id]
+      .find((value): value is string => typeof value === "string");
+    return observed !== undefined && expected.has(observed) ? artifact : undefined;
   }
 
   async sessionArtifacts(source: HookSource, sessionId: string): Promise<readonly StoredHookArtifact[]> {

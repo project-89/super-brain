@@ -33,13 +33,18 @@ export interface CaptureReceipt {
     readonly digest: string;
     readonly privateRevisionBinding?: Extract<SpoolJob, { kind: "trajectory" }>["privateRevisionBinding"];
   }>>;
-  readonly prepared?: { readonly state: CaptureState; readonly jobs: readonly SpoolJob[] };
+  readonly prepared?: {
+    readonly state: CaptureState;
+    readonly jobs: readonly SpoolJob[];
+    /** Absent on older commits, which contain every session's complete step journal. */
+    readonly changedSessionKeys?: readonly string[];
+  };
   readonly failure?: { readonly attempts: number; readonly lastAttemptAt: string; readonly message: string };
 }
 
 /** Atomic, synced, encrypted files. Exclusive publication handles concurrent relay processes. */
-async function writeProtected(path: string, value: unknown, key: Uint8Array, exclusive = false): Promise<boolean> {
-  await secureDirectory(dirname(path));
+async function writeProtected(path: string, value: unknown, key: Uint8Array, exclusive = false, batch = false): Promise<boolean> {
+  if (!batch) await secureDirectory(dirname(path));
   const temporary = `${path}.${randomUUID()}.tmp`;
   const file = await open(temporary, "wx", 0o600);
   try {
@@ -52,7 +57,7 @@ async function writeProtected(path: string, value: unknown, key: Uint8Array, exc
         throw error;
       }
     } else await rename(temporary, path);
-    await syncPrivateDirectory(dirname(path));
+    if (!batch) await syncPrivateDirectory(dirname(path));
     return true;
   } finally {
     await file.close().catch(() => undefined);
@@ -72,6 +77,17 @@ export function capturedTrajectoryCommandDigest(command: { readonly input: unkno
 const hash = (value: string): string => createHash("sha256").update(value).digest("hex");
 const filename = (id: string): string => `${hash(id)}.json.enc`;
 
+/** Normalize encrypted legacy envelopes lazily; their original bytes remain available for audit. */
+export function legacyHookOccurrence(item: Record<string, unknown>, retainEncryptedReasoning: boolean): HookOccurrence {
+  if (item.version !== 1 || typeof item.id !== "string" || !/^[a-zA-Z0-9-]{1,180}$/.test(item.id) ||
+      typeof item.receivedAt !== "string" || !Number.isFinite(Date.parse(item.receivedAt)) ||
+      !["claude-code", "codex", "hermes", "unknown"].includes(String(item.source)) ||
+      item.payload === null || typeof item.payload !== "object" || Array.isArray(item.payload)) throw new Error("Invalid legacy inbox record");
+  return { version: 1, id: `legacy-inbox:${item.id}`, source: item.source as HookSource,
+    occurredAt: item.receivedAt, endpoint: "/hook",
+    payload: redactJsonValue(item.payload, { retainEncryptedContent: retainEncryptedReasoning }).value as Record<string, unknown> };
+}
+
 export async function receiptEncryptionKey(config: CaptureConfig): Promise<Uint8Array> {
   if (config.vaultKeyPath !== undefined) return readVaultKey(config.vaultKeyPath);
   const path = join(config.stateRoot, "receipts.key");
@@ -81,6 +97,9 @@ export async function receiptEncryptionKey(config: CaptureConfig): Promise<Uint8
 
 export class HookOutbox {
   private readonly root: string;
+  private readonly index = new Map<string, { id: string; occurredAt: string }>();
+  /** Occurrences the daemon refused this run. They stay durable but must not fill every bounded batch. */
+  private readonly refused = new Set<string>();
   constructor(private readonly stateRoot: string, private readonly key: Uint8Array, private readonly retainEncryptedReasoning = false) { this.root = join(stateRoot, "receipts", "sender"); }
   async persist(source: HookSource, payload: Record<string, unknown>, endpoint: HookOccurrence["endpoint"] = "/hook", id: string = randomUUID()): Promise<HookOccurrence> {
     const occurrence: HookOccurrence = { version: 1, id, source, endpoint, occurredAt: new Date().toISOString(),
@@ -103,20 +122,78 @@ export class HookOutbox {
     }
   }
 
-  private async read(path: string): Promise<HookOccurrence> { return JSON.parse(decryptVaultLine((await readFile(path, "utf8")).trim(), this.key)) as HookOccurrence; }
-  async pending(): Promise<readonly HookOccurrence[]> {
+  private async read(path: string): Promise<HookOccurrence> {
+    const value = JSON.parse(decryptVaultLine((await readFile(path, "utf8")).trim(), this.key)) as Record<string, unknown>;
+    return value.endpoint === undefined ? legacyHookOccurrence(value, this.retainEncryptedReasoning) : value as unknown as HookOccurrence;
+  }
+  /** Import a validated occurrence without replacing its original timestamp or identity. */
+  async importOccurrence(occurrence: HookOccurrence): Promise<void> {
+    return this.withImportWriter(publish => publish([occurrence]));
+  }
+  /** Enroll one bounded import operation, rather than rechecking filesystem fences for every record. */
+  async withImportWriter(work: (publish: (occurrences: readonly HookOccurrence[], encryptedLegacyPaths?: ReadonlyMap<string, string>) => Promise<void>) => Promise<void>): Promise<void> {
+    await withPrivateRootWrite(this.stateRoot, "hook-relay", async () => {
+      await secureDirectory(this.root);
+      await work(async (occurrences, encryptedLegacyPaths) => {
+        if (occurrences.length > 64) throw new TypeError("receipt import batch exceeds 64 occurrences");
+        const results = await Promise.allSettled(occurrences.map(async occurrence => {
+          const path = join(this.root, filename(occurrence.id));
+          const legacyPath = encryptedLegacyPaths?.get(occurrence.id);
+          if (legacyPath !== undefined) {
+            // Existing inbox files are already durable and encrypted with this vault key.
+            // Linking avoids rewriting gigabytes; the directory sync below commits publication.
+            try { await link(legacyPath, path); return; }
+            catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+            if (JSON.stringify(await this.read(path)) !== JSON.stringify(occurrence)) throw new Error("imported receipt conflicts with existing occurrence");
+            return;
+          }
+          if (!await writeProtected(path, occurrence, this.key, true, true)) {
+            if (JSON.stringify(await this.read(path)) !== JSON.stringify(occurrence)) throw new Error("imported receipt conflicts with existing occurrence");
+          }
+        }));
+        await syncPrivateDirectory(this.root);
+        const failed = results.find(result => result.status === "rejected");
+        if (failed?.status === "rejected") throw failed.reason;
+      });
+    });
+  }
+  async pending(limit = 50): Promise<readonly HookOccurrence[]> {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("outbox limit must be a positive integer");
     let names: string[];
     try { names = await readdir(this.root); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") names = []; else throw error; }
-    const values = await Promise.all(names.filter((name) => name.endsWith(".json.enc")).map(async (name) => {
-      try { return await this.read(join(this.root, name)); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
-    }));
+    const present = new Set(names.filter(name => name.endsWith(".json.enc")));
+    for (const name of this.index.keys()) if (!present.has(name)) this.index.delete(name);
+    // Keep only ordering metadata, never the entire backlog's decrypted payloads.
+    const unindexed = [...present].filter(name => !this.index.has(name));
+    for (let offset = 0; offset < unindexed.length; offset += 32) {
+      await Promise.all(unindexed.slice(offset, offset + 32).map(async name => {
+        try { const value = await this.read(join(this.root, name)); this.index.set(name, { id: value.id, occurredAt: value.occurredAt }); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      }));
+    }
     const deferred = await new CaptureIngressJournal(this.stateRoot,this.key).pending("sender");
-    const merged = new Map([...deferred.map(record=>record.occurrence), ...values.filter((value): value is HookOccurrence => value !== undefined)].map(value=>[value.id,value]));
-    return [...merged.values()].sort((a, b) => a.occurredAt.localeCompare(b.occurredAt) || a.id.localeCompare(b.id));
+    const merged = new Map<string, { id: string; occurredAt: string; name?: string; occurrence?: HookOccurrence }>();
+    for (const { occurrence } of deferred) merged.set(occurrence.id, { ...occurrence, occurrence });
+    for (const [name, meta] of this.index) merged.set(meta.id, { ...meta, name });
+    const selected = [...merged.values()].sort((a, b) => Number(this.refused.has(a.id)) - Number(this.refused.has(b.id)) || a.occurredAt.localeCompare(b.occurredAt) || a.id.localeCompare(b.id)).slice(0, limit);
+    const values: HookOccurrence[] = [];
+    for (const item of selected) {
+      try { values.push(item.name === undefined ? item.occurrence! : await this.read(join(this.root, item.name))); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
+    return values;
   }
+  async snapshot(): Promise<{ pendingHooks: number }> {
+    const names = await readdir(this.root).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return []; throw error; });
+    return { pendingHooks: names.filter(name => name.endsWith(".json.enc")).length };
+  }
+  /** Retry a refused occurrence only after everything that has not been refused. */
+  refuse(id: string): void { this.refused.add(id); }
   async acknowledge(id: string): Promise<void> {
     return withPrivateRootWrite(this.stateRoot,"hook-relay",async()=>{
       try { await unlink(join(this.root, filename(id))); await syncPrivateDirectory(this.root); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      this.index.delete(filename(id));
+      this.refused.delete(id);
       const journal = new CaptureIngressJournal(this.stateRoot,this.key);
       for (const record of await journal.pending("sender")) if(record.occurrence.id===id) await journal.acknowledge(record);
     });
@@ -130,6 +207,7 @@ export async function deliverOccurrence(config: CaptureConfig, outbox: HookOutbo
       ...(occurrence.endpoint === "/decision" ? { "x-super-brain-operator-token": config.operatorToken } : { "x-super-brain-hook-token": config.hookToken }) },
     body: JSON.stringify(occurrence.payload), signal: AbortSignal.timeout(2_000),
   });
+  if (response.status >= 400 && response.status < 500) outbox.refuse(occurrence.id);
   if (!response.ok) throw new Error(`capture daemon rejected receipt with HTTP ${response.status}`);
   const result = await response.json() as { accepted?: unknown; receiptId?: unknown };
   if (result.accepted !== true || result.receiptId !== occurrence.id) throw new Error("capture acknowledgement does not match durable receipt");
@@ -144,6 +222,7 @@ export class CaptureReceiptQueue {
   private lastError: string | undefined;
   private lastEventTime = -1;
   private initialization: Promise<void> | undefined;
+  private readonly failedReceiptFiles = new Set<string>();
   constructor(private readonly engine: CaptureEngine, private readonly key: Uint8Array) { this.root = join(engine.config.stateRoot, "receipts", "receiver"); }
   private path(id: string): string { return join(this.root, filename(id)); }
   private async read(id: string): Promise<CaptureReceipt | undefined> {
@@ -172,7 +251,11 @@ export class CaptureReceiptQueue {
   }
   initialize(): Promise<void> {
     return this.initialization ??= this.list().then((receipts) => {
-      this.lastEventTime = Math.max(this.engine.eventWatermark(), ...receipts.map((receipt) => receipt.artifact.eventTime));
+      this.lastEventTime = this.engine.eventWatermark();
+      for (const receipt of receipts) {
+        this.lastEventTime = Math.max(this.lastEventTime, receipt.artifact.eventTime);
+        if (receipt.failure !== undefined) this.failedReceiptFiles.add(filename(receipt.occurrence.id));
+      }
     });
   }
   private async acceptNow(occurrence: HookOccurrence, authority?: HookAuthority, originalReceivedAt?: string): Promise<CaptureAcknowledgement> {
@@ -237,11 +320,15 @@ export class CaptureReceiptQueue {
     }).finally(() => { this.processing = undefined; });
   }
   async snapshot(): Promise<{ accepted: number; completed: number; rejected: number; failed: number; lastError?: string }> {
-    const receipts = await this.list();
-    const completed = await readdir(join(this.root, "completed")).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return []; throw error; });
-    const rejected = await readdir(join(this.root, "rejected")).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return []; throw error; });
-    return { accepted: receipts.length, completed: completed.filter((name) => name.endsWith(".json.enc")).length,
-      rejected: rejected.filter((name) => name.endsWith(".json.enc")).length, failed: receipts.filter((r) => r.failure !== undefined).length, ...(this.lastError === undefined ? {} : { lastError: this.lastError }) };
+    await this.initialize();
+    const names = async (path: string) => (await readdir(path).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return []; throw error; })).filter(name => name.endsWith(".json.enc"));
+    const [pending, completed, rejected] = await Promise.all([names(this.root), names(join(this.root, "completed")), names(join(this.root, "rejected"))]);
+    const completedNames = new Set(completed);
+    const accepted = pending.filter(name => !completedNames.has(name));
+    // Prepared receipts contain full commit state. Health checks and replay backpressure
+    // must never decrypt that state just to count queue entries.
+    return { accepted: accepted.length, completed: completed.length, rejected: rejected.length,
+      failed: accepted.filter(name => this.failedReceiptFiles.has(name)).length, ...(this.lastError === undefined ? {} : { lastError: this.lastError }) };
   }
   async restorePrepared(): Promise<void> {
     for (const receipt of await this.list()) {
@@ -262,6 +349,7 @@ export class CaptureReceiptQueue {
       ...completed, eventDigests, trajectoryWitnesses, occurrence: { ...completed.occurrence, payload: {} }, status: "completed",
     }, this.key);
     await unlink(this.path(receipt.occurrence.id));
+    this.failedReceiptFiles.delete(filename(receipt.occurrence.id));
     await syncPrivateDirectory(this.root);
   }
   async idle(): Promise<void> { await this.processing; }
@@ -281,10 +369,12 @@ export class CaptureReceiptQueue {
         const latest = await this.read(receipt.occurrence.id) ?? receipt;
         await writeProtected(this.path(receipt.occurrence.id), { ...latest, failure: { attempts: (latest.failure?.attempts ?? 0) + 1,
           lastAttemptAt: new Date().toISOString(), message: error instanceof Error ? error.message.slice(0, 300) : "capture processing failed" } }, this.key);
+        this.failedReceiptFiles.add(filename(receipt.occurrence.id));
         if (error instanceof TypeError && latest.status === "accepted") {
           const rejected = await this.read(receipt.occurrence.id);
           await writeProtected(join(this.root, "rejected", filename(receipt.occurrence.id)), { ...rejected, status: "rejected" }, this.key);
           await unlink(this.path(receipt.occurrence.id));
+          this.failedReceiptFiles.delete(filename(receipt.occurrence.id));
           await syncPrivateDirectory(this.root);
           continue;
         }

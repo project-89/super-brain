@@ -121,6 +121,22 @@ printf '%s' '{"session_id":"...","summary":"Operator accepted the verified resul
 
 ## Receipt durability and authority
 
+Upgrades from the former `inbox/pending` format must stop the old daemon before
+running `super-brain-capture migrate-inbox --confirm` with the new build. Without
+`--confirm`, the command only counts pending legacy hooks. Migration preserves
+the original occurrence time and gives each legacy ID a stable `legacy-inbox:`
+receipt ID. It publishes encrypted sender receipts in bounded, synced batches,
+then archives the originals under `inbox/migrated`. Existing encrypted envelopes
+are hard-linked and normalized on replay; plaintext legacy records are encrypted
+before publication. Interrupted migrations can be rerun. Corrupt or conflicting
+records stop migration and remain available for inspection. Failed legacy inbox
+records are left untouched.
+
+The sender builds an ordering metadata index with bounded reads, then replays at
+most 50 occurrences per pass; replay pauses when the receiver has 100 pending receipts. `/health` reports the
+remaining sender queue as `sender.pendingHooks`, separately from accepted receiver
+receipts and outbound delivery jobs.
+
 Run one daemon per state directory. The relay saves a redacted, encrypted
 occurrence in `stateRoot/receipts/sender` before contacting the daemon. A 202
 acknowledgement means the receiver has durably accepted that occurrence; Git,
@@ -132,6 +148,8 @@ occurrence identity. The daemon replays pending sender files after downtime.
 Receiver processing first saves an encrypted prepared state/event batch, then
 syncs the resulting step journals, state and outbound jobs before creating a
 completion tombstone. Startup finishes prepared batches before hydrating state.
+Prepared commits retain full state metadata and only the changed session journals;
+unchanged journals stay on disk. Older full-state prepared commits remain recoverable.
 Transient failures retain ordering. Invalid payloads remain in an encrypted
 `receipts/receiver/rejected` directory for inspection. `/health` includes receipt
 pending, completed, rejected and failure counts. A relay timeout is an ambiguous

@@ -12,6 +12,7 @@ export * from "./types.js";
 export * from "./transcript-vault.js";
 export * from "./evidence.js";
 export * from "./receipts.js";
+export * from "./migrate-inbox.js";
 export * from "./repository.js";
 export * from "./repository-snapshot.js";
 export * from "./runtime.js";
