@@ -1075,7 +1075,8 @@ function startEventStream(request: IncomingMessage, response: ServerResponse, de
     } catch (error) { fail(error); }
     finally {
       polling = false;
-      if (ingestion && !closed) {
+      // The response's close event can trail the socket; do not read another page for a gone client.
+      if (ingestion && !closed && !request.socket.destroyed) {
         // A scanned page may contain only denied rows. Continue on scan progress,
         // yielding between bounded pages, until the committed backlog is empty.
         if (progressed) {
