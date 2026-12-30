@@ -86,7 +86,10 @@ try {
     await assert.rejects(runtime.query(sql), { code: '42501' });
   }
   report.checks.push('runtime-role-cannot-alter-or-bypass');
-  const command = { stamp: { id: randomUUID(), t: 200, worldDate: '2026-09-05' }, input: { id: randomUUID(), source: 'deployment-fixture', applicability: { kind: 'global' }, content: { decision: 'synthetic-only' }, tags: [] } };
+  // Memory ids must be UUIDv7.
+  const time = Date.now().toString(16).padStart(12, '0');
+  const memoryId = `${time.slice(0, 8)}-${time.slice(8)}-7${randomUUID().slice(15)}`;
+  const command = { stamp: { id: randomUUID(), t: 200, worldDate: '2026-09-05' }, input: { id: memoryId, source: 'deployment-fixture', applicability: { kind: 'global' }, content: { decision: 'synthetic-only' }, tags: [] } };
   const accepted = await http(apiA, `${route}/memories`, { method: 'POST', body: command });
   assert.equal(accepted.status, 201);
   const retried = await http(apiB, `${route}/memories`, { method: 'POST', body: command });
