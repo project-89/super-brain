@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 
 import { Pool, type PoolClient, type PoolConfig, type QueryResultRow } from "pg";
+
+import { tolerateConnectionLoss } from "./pool.js";
 import { checkedSchemaMode, recordSchemaVersion, TENANCY_SCHEMA, verifyPostgresSchema, type PostgresSchemaMode } from "./schema.js";
 
 const IDENTIFIER = /^[a-z_][a-z0-9_]*$/i;
@@ -156,6 +158,7 @@ export class PostgresTenantAdministration {
   constructor(options: PostgresTenantAdministrationOptions) {
     if (options.connectionString.trim().length === 0) throw new TypeError("connectionString is required");
     this.pool = new Pool({ connectionString: options.connectionString, connectionTimeoutMillis: 5_000, ...options.pool });
+    tolerateConnectionLoss(this.pool);
     this.schemaName = options.schema ?? "public";
     this.schema = checkedIdentifier(this.schemaName);
     this.schemaMode = checkedSchemaMode(options.schemaMode);

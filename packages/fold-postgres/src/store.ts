@@ -2,6 +2,8 @@ import { isDeepStrictEqual } from "node:util";
 
 import { Pool, type PoolClient, type PoolConfig, type QueryResult, type QueryResultRow } from "pg";
 
+import { tolerateConnectionLoss } from "./pool.js";
+
 import { compareEventKeys, type FoldLogEntry } from "@_89/fold";
 import { BoundedCache, EpisodeService, immutable } from "@_89/fold-sdk";
 import { episodeWindowFromEvent } from "@_89/fold-epistemic";
@@ -352,6 +354,7 @@ export class PostgresFoldDatabase {
     this.schema = checkedIdentifier(this.schemaName);
     this.schemaMode = checkedSchemaMode(options.schemaMode);
     this.pool = new Pool({ connectionString: options.connectionString, connectionTimeoutMillis: 5_000, ...options.pool });
+    tolerateConnectionLoss(this.pool);
     this.requireRlsEnforcement = options.requireRlsEnforcement === true;
     const budget = options.eventCacheBytes ?? 128 * 1024 * 1024;
     this.eventPageSize = options.eventPageSize ?? 1_000;

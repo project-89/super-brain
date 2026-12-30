@@ -224,6 +224,21 @@ integrationDescribe("Postgres Fold store", () => {
     expect((await selected().transcriptRuns(access))).toHaveLength(3);
   });
 
+  it("survives losing its idle connections and reconnects", async () => {
+    const applicationName = `idle-loss-${randomUUID()}`;
+    const own = new PostgresFoldDatabase({ connectionString: connectionString!, schema: `idle_loss_${randomUUID().replaceAll("-", "")}`, pool: { application_name: applicationName } });
+    const outside = new Pool({ connectionString: connectionString! });
+    try {
+      const tenant = { organizationId: "idle", workspaceId: "idle" };
+      await own.appendEntries(tenant, [entry("before", 1)]);
+      // Without a pool error handler this is an uncaught exception that ends the process.
+      const lost = await outside.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1", [applicationName]);
+      expect(lost.rowCount).toBeGreaterThan(0);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(await own.readEntries(tenant)).toHaveLength(1);
+    } finally { await outside.end(); await own.close(); }
+  });
+
   it("validates point appends with durable retries, collisions and concurrent timestamp ordering", async () => {
     const tenant = { organizationId: `point-${workspaceId}`, workspaceId: "point" };
     const access = { principalId: "test-user", workspaceId: tenant.workspaceId, workspaceRole: "owner" as const, spaceRoles: {} };
