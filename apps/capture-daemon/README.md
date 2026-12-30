@@ -21,7 +21,7 @@ is observed. Known outcomes carry `outcomeEvidence` with canonical event and
 artifact references. Legacy recorded outcomes are not rewritten.
 
 The Claude installer subscribes to the full current lifecycle surface,
-including subagents, tasks, permissions, compaction, model switches, worktrees,
+including subagents, tasks, permissions, compaction, model switches,
 elicitation, configuration changes, watched high-value project files, and stop
 failures. Hook-derived file collections are emitted across numbered canonical
 pages instead of being clipped. Hooks without a richer domain mapping are still retained in the vault and emitted as canonical
@@ -268,3 +268,5 @@ attestation.
 Set `processingStatusFile` in the capture config, or `SUPER_BRAIN_WORKER_STATUS_FILE` in its process environment, to the memory worker's sanitized `processing-status.json` publication. The default is unconfigured. `GET /processing` requires the separate `x-super-brain-operator-token`; the hook token cannot inspect this endpoint. No request-supplied path is accepted.
 
 The bridge reads at most 64 KiB through a no-follow/nonblocking regular-file descriptor and checks owner-only permissions and current UID on that same descriptor. It validates version and tenant and emits only allowlisted aggregate counts, kind counts, observed time and measured pending lag. Stopped, missing, corrupt, changed, public, symlinked, future-dated and older-than-60-second publications return explicit unavailability rather than zero counts or healthy status. No job IDs, payloads, filesystem paths, credentials or worker principal are returned.
+
+Claude `WorktreeCreate` and `WorktreeRemove` hooks are deliberately excluded: they override worktree management rather than observing it. Reinstalling hooks removes older capture relay entries from these events while preserving custom worktree handlers.
