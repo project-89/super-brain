@@ -68,7 +68,7 @@ function trigger(id: string, kind = 'memory.recorded'): FoldEvent {
 }
 function mockClient(events: FoldEvent[] = [runEvent], runs: TranscriptRun[] = [run]) {
   const client = {
-    identity: vi.fn().mockResolvedValue({ principalId: 'worker-a', organizationId: 'org-a', workspaceId: 'workspace-a' }),
+    identity: vi.fn().mockResolvedValue({ principalId: 'worker-a', organizationId: 'org-a', workspaceId: 'workspace' }),
     eventById: vi.fn().mockImplementation(async (id: string) => events.find((event) => event.id === id)),
     transcriptRuns: vi.fn().mockResolvedValue(runs),
     transcriptRun: vi.fn().mockResolvedValue(undefined),

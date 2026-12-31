@@ -22,6 +22,8 @@ export type MemoryFeedbackRecord = MemoryFeedbackInput & { readonly recordType: 
 export interface MemoryFeedbackSummary {
   readonly memoryId: string; readonly memoryRevision: number;
   readonly offered: number; readonly injected: number; readonly used: number; readonly outcomes: number;
+  /** Null when the read did not resolve trajectory results. */
+  readonly outcomeSuccesses: number | null; readonly outcomeFailures: number | null;
   readonly helpful: number; readonly unhelpful: number; readonly superseded: number;
   readonly distinctActors: number; readonly legacyUnversioned: number;
   readonly reviewSuggested: boolean; readonly basis: "actor-reported";
@@ -74,11 +76,13 @@ export function memoryFeedbackRecordsFromEvent(event: FoldEvent): MemoryFeedback
   return records;
 }
 /** Deduplicate delivery by actor/recall/revision/signal; reports never change claim validity or confidence. */
-export function summarizeMemoryFeedback(records: readonly MemoryFeedbackRecord[], memoryId: string, memoryRevision: number): MemoryFeedbackSummary {
+export function summarizeMemoryFeedback(records: readonly MemoryFeedbackRecord[], memoryId: string, memoryRevision: number, options: { outcomeResults?: ReadonlyMap<string, "success" | "failure" | "unknown"> } = {}): MemoryFeedbackSummary {
   const all = records.filter((record) => record.memoryId === memoryId);
   const rows = [...new Map(all.filter((record): record is MemoryFeedbackRecord & MemoryFeedbackInputV2 => "version" in record && record.memoryRevision === memoryRevision).map((record) => [JSON.stringify([record.actorId, record.recallId, record.signal, record.judgment, record.outcomeEventId]), record])).values()];
   const count = (signal: string) => rows.filter((row) => row.signal === signal).length;
   const latestJudgments = [...new Map(rows.filter((row) => row.signal === "judged").sort((a, b) => a.atMs - b.atMs).map((row) => [row.actorId, row])).values()];
   const judgments = (value: string) => latestJudgments.filter((row) => row.judgment === value).length;
-  return { memoryId, memoryRevision, offered: count("offered"), injected: count("injected"), used: count("used"), outcomes: count("outcome"), helpful: judgments("helpful"), unhelpful: judgments("unhelpful"), superseded: judgments("superseded"), distinctActors: new Set(rows.map((row) => row.actorId)).size, legacyUnversioned: all.filter((row) => !("version" in row)).length, reviewSuggested: judgments("unhelpful") + judgments("superseded") > 0, basis: "actor-reported" };
+  const linkedResults = options.outcomeResults === undefined ? undefined : rows.flatMap((row) => row.signal === "outcome" && row.outcomeEventId !== undefined ? [options.outcomeResults?.get(row.outcomeEventId)] : []);
+  return { memoryId, memoryRevision, outcomeSuccesses: linkedResults?.filter((result) => result === "success").length ?? null,
+    outcomeFailures: linkedResults?.filter((result) => result === "failure").length ?? null, offered: count("offered"), injected: count("injected"), used: count("used"), outcomes: count("outcome"), helpful: judgments("helpful"), unhelpful: judgments("unhelpful"), superseded: judgments("superseded"), distinctActors: new Set(rows.map((row) => row.actorId)).size, legacyUnversioned: all.filter((row) => !("version" in row)).length, reviewSuggested: judgments("unhelpful") + judgments("superseded") > 0, basis: "actor-reported" };
 }

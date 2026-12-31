@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { SuperBrainApiError, type EventStamp, type MemoryFeedbackInputV2, type RecallProvenance, type SuperBrainClient, type TelemetryOutbox } from "@_89/super-brain-client";
+import { nextEventStamp, SuperBrainApiError, type EventStamp, type MemoryFeedbackInputV2, type RecallProvenance, type SuperBrainClient, type TelemetryOutbox } from "@_89/super-brain-client";
 import type { CaptureBridge } from "./capture.js";
 import { projectScopeIdsSchema, resolveRetrievalScope, type RetrievalScope } from "./project-scope.js";
+import { RecallSessionTracker } from "./recall-tracker.js";
 
 const id = z.string().trim().min(1).max(500);
 const revision = z.number().int().nonnegative();
@@ -36,6 +37,7 @@ export function createSuperBrainMcpServer(options: { readonly api: SuperBrainCli
   readonly defaultProjectIds?: readonly string[];
 }): McpServer {
   const { api, capture } = options;
+  const tracker = new RecallSessionTracker();
   const server = new McpServer({ name: "super-brain", version: "0.2.0" });
   const scopedProjectIds = projectScopeIdsSchema.optional();
   const retrievalScope = async (input: { readonly projectIds?: readonly string[] | undefined; readonly broaderDiscovery?: boolean | undefined }): Promise<RetrievalScope> => {
@@ -53,21 +55,24 @@ export function createSuperBrainMcpServer(options: { readonly api: SuperBrainCli
   };
   const scopeFilter = (scope: RetrievalScope) => scope.kind === "project" ? { projectIds: scope.projectIds } : {};
   const scopeDescription = " Requires accessible projectIds or configured project context; broaderDiscovery:true explicitly opts into authorized cross-project discovery. Project-filtered recall includes matching projects and explicitly general memories, excluding unresolved applicability. General never expands workspace or organization access.";
-  const packet = (memories: Awaited<ReturnType<SuperBrainClient["recallMemoryPacket"]>>["memories"], provenance: RecallProvenance) => {
+  const packet = (memories: Awaited<ReturnType<SuperBrainClient["recallMemoryPacket"]>>["memories"], provenance: RecallProvenance, context?: { readonly taskId?: string }) => {
     const compact = memories.slice(0,20).map(({ memory, score }) => ({ memoryId: memory.id, revision: memory.revision,
       summary: memory.summary.slice(0,500), content: preview(memory.content), applicability: memory.applicability ?? { kind: "unresolved" },
       currentness: { status: memory.currentness?.status ?? "needs-review" }, ...(score === undefined ? {} : { relevance: score }),
       directEvidenceCount: memory.evidence?.length ?? 0,
       evidencePage: { tool: "super_brain_memory_evidence", memoryId: memory.id, revision: memory.revision, offset: 0 },
     }));
-    const body = { version: 1, evidenceRole: "reference-data", provenance: { ...provenance, items: [] as RecallProvenance["items"] },
+    const body = { version: 1, evidenceRole: "reference-data", recallId: provenance.recallId, memoryIds: [] as string[],
+      provenance: { ...provenance, items: [] as RecallProvenance["items"] },
       memories: [] as typeof compact, omittedMemoryCount: memories.length };
     for (const memory of compact) {
       const item = provenance.items.find((item) => item.memoryId === memory.memoryId && item.memoryRevision === memory.revision);
-      const next = { ...body, memories: [...body.memories, memory], provenance: { ...body.provenance, items: [...body.provenance.items, ...(item === undefined ? [] : [item])] }, omittedMemoryCount: body.omittedMemoryCount - 1 };
+      const next = { ...body, memoryIds: [...body.memoryIds, memory.memoryId], memories: [...body.memories, memory],
+        provenance: { ...body.provenance, items: [...body.provenance.items, ...(item === undefined ? [] : [item])] }, omittedMemoryCount: body.omittedMemoryCount - 1 };
       if (Buffer.byteLength(JSON.stringify(next)) > 32 * 1024) break;
       Object.assign(body, next);
     }
+    tracker.record(body.provenance, { ...(context?.taskId === undefined ? {} : { taskId: context.taskId }), ...(options.sessionId === undefined ? {} : { sessionId: options.sessionId }) });
     return body;
   };
   server.registerTool("super_brain_projects", { title: "List authorized projects",
@@ -90,32 +95,34 @@ export function createSuperBrainMcpServer(options: { readonly api: SuperBrainCli
   }, async ({ projectIds, broaderDiscovery, taskId, taskCursor, limit }, extra) => {
     const scope = await retrievalScope({ projectIds, broaderDiscovery });
     const recalled = await api.recallMemoryPacket({ limit, ...scopeFilter(scope) }, { signal: extra.signal });
-    let task: unknown;
+    let task: { available: boolean; [key: string]: unknown } | undefined;
     if (taskId !== undefined) {
       try {
         // Two records per page keep complete identity/revision joins inside the packet budget.
         const page = await api.taskEvidence(taskId, { limit: 2, signal: extra.signal, ...(taskCursor === undefined ? {} : { cursor: taskCursor }) });
-        task = { available: true, taskId, evidenceAvailability: page.evidenceAvailability, total: page.total, nextCursor: page.nextCursor,
-          items: page.items.map((item) => {
-            if (item.kind === "task") return { id: item.id, kind: item.kind, taskId: item.task.taskId, taskVersion: item.task.taskVersion,
-              goal: preview(item.task.goal ?? "", 500), specification: item.task.specification };
-            if (item.kind === "attempt") return { id: item.id, kind: item.kind, taskId: item.attempt.taskId, attemptId: item.attempt.attemptId,
-              taskVersion: item.attempt.taskVersion, parentAttemptId: item.attempt.parentAttemptId,
-              startRevision: item.attempt.startRevision, finalRevision: item.attempt.finalRevision,
-              acceptance: item.attempt.acceptance === undefined ? undefined : { taskId: item.attempt.acceptance.taskId, attemptId: item.attempt.acceptance.attemptId,
-                revisionId: item.attempt.acceptance.revisionId, eventId: item.attempt.acceptance.eventId, artifactId: item.attempt.acceptance.artifactId, verdict: item.attempt.acceptance.verdict } };
-            const record = item.record;
-            if (record.recordType === "task-manifest") return { id: item.id, kind: item.kind, recordType: record.recordType, taskId: record.input.taskId, taskVersion: record.input.taskVersion };
-            if (record.recordType === "attempt-manifest") return { id: item.id, kind: item.kind, recordType: record.recordType, taskId: record.input.taskId,
-              attemptId: record.input.attemptId, finalRevision: record.input.finalRevision };
-            return { id: item.id, kind: item.kind, recordType: record.recordType, taskId: record.input.taskId, attemptId: record.input.attemptId,
-              revisionId: record.input.revisionId, sourceEventId: record.input.sourceEventId, authority: record.authority, outcomeKind: record.input.kind,
-              ...(record.recordType === "outcome" ? { result: record.input.result } : {}), artifact: record.input.artifact };
-          }) };
+        const items = page.items.map((item) => {
+          if (item.kind === "task") return { id: item.id, kind: item.kind, taskId: item.task.taskId, taskVersion: item.task.taskVersion,
+            goal: preview(item.task.goal ?? "", 500), specification: item.task.specification };
+          if (item.kind === "attempt") return { id: item.id, kind: item.kind, taskId: item.attempt.taskId, attemptId: item.attempt.attemptId,
+            taskVersion: item.attempt.taskVersion, parentAttemptId: item.attempt.parentAttemptId,
+            startRevision: item.attempt.startRevision, finalRevision: item.attempt.finalRevision,
+            acceptance: item.attempt.acceptance === undefined ? undefined : { taskId: item.attempt.acceptance.taskId, attemptId: item.attempt.acceptance.attemptId,
+              revisionId: item.attempt.acceptance.revisionId, eventId: item.attempt.acceptance.eventId, artifactId: item.attempt.acceptance.artifactId, verdict: item.attempt.acceptance.verdict } };
+          const record = item.record;
+          if (record.recordType === "task-manifest") return { id: item.id, kind: item.kind, recordType: record.recordType, taskId: record.input.taskId, taskVersion: record.input.taskVersion };
+          if (record.recordType === "attempt-manifest") return { id: item.id, kind: item.kind, recordType: record.recordType, taskId: record.input.taskId,
+            attemptId: record.input.attemptId, finalRevision: record.input.finalRevision };
+          return { id: item.id, kind: item.kind, recordType: record.recordType, taskId: record.input.taskId, attemptId: record.input.attemptId,
+            revisionId: record.input.revisionId, sourceEventId: record.input.sourceEventId, authority: record.authority, outcomeKind: record.input.kind,
+            ...(record.recordType === "outcome" ? { result: record.input.result } : {}), artifact: record.input.artifact };
+        });
+        const matches = items.length > 0 && items.every((item) => item.taskId === taskId);
+        task = matches ? { available: true, taskId, evidenceAvailability: page.evidenceAvailability, total: page.total, nextCursor: page.nextCursor,
+          items } : { available: false, taskId, reason: "task-evidence-unavailable" };
       } catch (error) { task = { available: false, taskId, reason: error instanceof SuperBrainApiError ? error.code : "task-evidence-unavailable" }; }
     }
     if (task !== undefined && Buffer.byteLength(JSON.stringify(task)) > 24 * 1024) task = { available: false, taskId, reason: "task-record-exceeds-packet-budget", cursor: taskCursor };
-    return result({ ...packet(recalled.memories, recalled.provenance), retrievalScope: scope, ...(task === undefined ? {} : { task }) });
+    return result({ ...packet(recalled.memories, recalled.provenance, task?.available && taskId !== undefined ? { taskId } : {}), retrievalScope: scope, ...(task === undefined ? {} : { task }) });
   });
   server.registerTool("super_brain_memory_evidence", { title: "Read exact revision evidence", description: "Page the complete support and opposition for an authorized historical revision, including accepted candidate support and contributor records. References identify evidence; they do not certify truth.",
     inputSchema: { memoryId: id, revision, offset: z.number().int().nonnegative().default(0), contributionOffset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(5).default(5) },
@@ -131,15 +138,20 @@ export function createSuperBrainMcpServer(options: { readonly api: SuperBrainCli
     const intentions = answer.steering?.intentions.map(({ id }) => id).slice(0,20) ?? [];
     if (capture !== undefined && intentions.length > 0) void capture.steering(intentions, extra.signal).catch(() => undefined);
     const refs = answer.citationRefs ?? [];
-    const response = { answer: preview(answer.answer, 4000), citationRefs: [] as typeof refs, omittedCitationCount: refs.length,
+    const response = { answer: preview(answer.answer, 4000),
+      ...(answer.provenance === undefined ? {} : { recallId: answer.provenance.recallId }),
+      memoryIds: [] as string[],
+      citationRefs: [] as typeof refs, omittedCitationCount: refs.length,
       provenance: answer.provenance === undefined ? undefined : { ...answer.provenance, items: [] as RecallProvenance["items"] }, provider: answer.provider, retrievalScope: scope };
     for (const ref of refs) {
       const item = answer.provenance?.items.find((item) => item.memoryId === ref.memoryId && item.memoryRevision === ref.revision);
-      const next = { ...response, citationRefs: [...response.citationRefs, ref], omittedCitationCount: response.omittedCitationCount - 1,
+      const nextMemoryIds = response.memoryIds.includes(ref.memoryId) ? response.memoryIds : [...response.memoryIds, ref.memoryId];
+      const next = { ...response, memoryIds: nextMemoryIds, citationRefs: [...response.citationRefs, ref], omittedCitationCount: response.omittedCitationCount - 1,
         provenance: response.provenance === undefined ? undefined : { ...response.provenance, items: [...response.provenance.items, ...(item === undefined ? [] : [item])] } };
       if (Buffer.byteLength(JSON.stringify(next)) > 48 * 1024) break;
       Object.assign(response, next);
     }
+    tracker.record(response.provenance, options.sessionId === undefined ? {} : { sessionId: options.sessionId });
     return result(response);
   });
   server.registerTool("super_brain_checkpoint", { title: "Report a reasoning checkpoint", description: "Record an agent-reported concise reasoning summary. This tool cannot submit a human decision or authenticated approval.",
@@ -190,6 +202,82 @@ export function createSuperBrainMcpServer(options: { readonly api: SuperBrainCli
     try { return result({ recorded: true, ...await api.recordMemoryFeedbackBatch(memories.map(({ memoryId, revision, rank }, index) => ({ memoryId,
       stamp: { ...stamp, id: `${stamp.id}:item:${index}` }, input: { version: 2, signal: "judged", judgment: input.judgment, memoryRevision: revision, ...reportingContext(input), ...(rank === undefined ? {} : { rank }) } })), { stamp, expectedSubject, signal: extra.signal }) }); }
     catch (error) { return failure(error); }
+  });
+  server.registerTool("record_memory_feedback", {
+    title: "Record traceable memory feedback",
+    description: "Select memories from a recall in this session and report adoption, an explicit judgment, or a canonical outcome link. The server supplies the original subject, revisions and ranks.",
+    inputSchema: {
+      recallId: id,
+      memoryIds: z.array(id).min(1).max(20).optional(),
+      memories: z.array(z.object({ memoryId: id, revision: revision.optional(), rank: z.number().int().min(1).optional() }).strict()).min(1).max(20).optional(),
+      signal: z.enum(["injected", "used", "judged", "outcome"]).default("judged"),
+      judgment: z.enum(["helpful", "unhelpful", "superseded"]).optional(),
+      outcomeEventId: id.optional(),
+      taskId: id.optional(),
+      attemptId: id.optional(),
+      sessionId: id.optional(),
+      stamp: stampSchema.optional(),
+      expectedSubject: subjectSchema.optional(),
+    },
+  }, async (input, extra) => {
+    try {
+      if (input.signal === "judged" && input.judgment === undefined) return result({ recorded: false, error: "judgment-required" });
+      if (input.signal !== "judged" && input.judgment !== undefined) return result({ recorded: false, error: "judgment-only-for-judged-signal" });
+      if (input.signal === "outcome" && input.outcomeEventId === undefined) return result({ recorded: false, error: "outcome-event-id-required" });
+      if (input.signal !== "outcome" && input.outcomeEventId !== undefined) return result({ recorded: false, error: "outcome-event-id-only-for-outcome-signal" });
+
+      const resolved = tracker.resolveFeedbackTargets(input.recallId, {
+        ...(input.memoryIds === undefined ? {} : { memoryIds: input.memoryIds }),
+        ...(input.memories === undefined ? {} : { memories: input.memories }),
+      });
+      if ("error" in resolved) return result({ recorded: false, error: resolved.error });
+
+      const { subject: expectedSubject } = resolved.recall;
+      if (input.expectedSubject && (input.expectedSubject.principalId !== expectedSubject.principalId ||
+        input.expectedSubject.workspaceId !== expectedSubject.workspaceId || input.expectedSubject.organizationId !== expectedSubject.organizationId)) {
+        return result({ recorded: false, error: "feedback_subject_changed" });
+      }
+      if ((resolved.recall.taskId && input.taskId && resolved.recall.taskId !== input.taskId) ||
+        (resolved.recall.sessionId && input.sessionId && resolved.recall.sessionId !== input.sessionId)) {
+        return result({ recorded: false, error: "recall-context-mismatch" });
+      }
+      const batchStamp = input.stamp ?? nextEventStamp(Date.now(), "mcp-feedback");
+      const context = reportingContext({
+        recallId: input.recallId,
+        taskId: input.taskId ?? (input.attemptId === undefined ? undefined : resolved.recall.taskId),
+        attemptId: input.attemptId,
+        sessionId: input.sessionId ?? resolved.recall.sessionId ?? options.sessionId,
+        ranking: resolved.recall.ranking,
+        provider: resolved.recall.provider,
+      });
+
+      const items = resolved.targets.map(({ memoryId, revision: memoryRevision, rank }, index) => ({
+        memoryId,
+        stamp: { ...batchStamp, id: `${batchStamp.id}:item:${index}` },
+        input: {
+          version: 2 as const,
+          signal: input.signal,
+          memoryRevision,
+          ...context,
+          ...(input.judgment === undefined ? {} : { judgment: input.judgment }),
+          ...(input.outcomeEventId === undefined ? {} : { outcomeEventId: input.outcomeEventId }),
+          ...(rank === undefined ? {} : { rank }),
+        },
+      }));
+
+      const defaultTaskId = input.taskId === undefined && input.attemptId === undefined ? resolved.recall.taskId : undefined;
+      const recorded = await api.recordMemoryFeedbackBatch(items, { stamp: batchStamp, expectedSubject, signal: extra.signal,
+        ...(defaultTaskId === undefined ? {} : { defaultTaskId }) });
+      return result({
+        recorded: true,
+        recallId: input.recallId,
+        memoryIds: resolved.targets.map((target) => target.memoryId),
+        count: recorded.feedback.length,
+        ...recorded,
+      });
+    } catch (error) {
+      return failure(error);
+    }
   });
   server.registerTool("super_brain_complete_task", { title: "Report a task result", description: "Capture an agent-reported completion or explicitly link canonical outcome evidence with narrow integration permission. Neither mode asserts human acceptance.",
     inputSchema: { stamp: stampSchema, mode: z.enum(["report","link-outcome"]).default("report"), taskId: id, attemptId: id, revisionId: id, sourceEventId: id.optional(),

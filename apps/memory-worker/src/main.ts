@@ -105,7 +105,10 @@ async function main(): Promise<void> {
     ? createCapturedTrajectoryVerifier({ organizationId, workspaceId, trustedSensorId, stateRoot: captureStateRoot, receiptEncryptionKey: captureReceiptKey }) : undefined;
   if (autoPromote && verifyCapturedEvent === undefined) console.error("[memory-worker] Promotion is disabled until an explicit capture witness verifier is configured");
   const statusFile = process.env.SUPER_BRAIN_WORKER_STATUS_FILE ?? join(resolvedStateRoot, "processing-status.json");
+  const extractionMode = option("--extraction-mode") ?? "hybrid";
+  if (extractionMode !== "hybrid" && extractionMode !== "outcome-grounded" && extractionMode !== "legacy") throw new TypeError("Invalid extraction mode");
   const worker = new TranscriptMemoryWorker({
+    extractionMode,
     client,
     vaultRoot,
     maxCandidatesPerRun,

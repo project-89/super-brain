@@ -5,8 +5,9 @@ import { createHash } from "node:crypto";
 import type { MemoryCandidateInput, MemoryCandidateView, PersonalMemory } from "@_89/fold-epistemic";
 import { SuperBrainApiError, type SuperBrainClient } from "@_89/super-brain-client";
 import type { TranscriptRun } from "@_89/fold-transcript";
+import { parseClaudeTranscript, storeRedactedArtifact } from "@_89/super-brain-importer";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { TranscriptMemoryWorker, consolidateCandidateEvidence, RULE_EXTRACTOR, type ExtractedCandidate } from "../src/index.js";
+import { TranscriptMemoryWorker, consolidateCandidateEvidence, type DurableWorkerJobs, RULE_EXTRACTOR, type ExtractedCandidate } from "../src/index.js";
 
 const roots: string[] = [];
 const workers: TranscriptMemoryWorker[] = [];
@@ -102,7 +103,7 @@ describe("durable memory processing", () => {
     const sha = createHash("sha256").update(record).digest("hex");
     const run: TranscriptRun = { id: "opaque-run", nativeId: "native-run", source: "claude-code", artifactId: "opaque-artifact", projectId: "project-a", projectResolution: "resolved",
       counts: { records: 1, turns: 1, messages: 1, actions: 0, unknown: 0 }, segments: [] };
-    fixture.client.transcriptRun.mockResolvedValue({ run, artifact: { id: run.artifactId, source: run.source, sha256: sha, storedSha256: sha, parser: { id: "claude-jsonl", version: "2" }, stored: true },
+    fixture.client.transcriptRun.mockResolvedValue({ publicationSource: { eventId: "run-event", scope: { workspace: "workspace-a" } }, run, artifact: { id: run.artifactId, source: run.source, sha256: sha, storedSha256: sha, parser: { id: "claude-jsonl", version: "2" }, contentPolicy: "redacted", stored: true },
       chunks: [{ turns: [{ id: "opaque-canonical-turn", ordinal: 0, roles: ["user"] }] }] });
     await instance.processRun(run, "run-event", true);
     expect((await instance.coverage()).waiting).toBe(1);
@@ -280,4 +281,164 @@ describe("operator evidence repair and restricted cognition", () => {
     expect(fixture.client.askReasoning).not.toHaveBeenCalled();
     expect((await instance.coverage()).byKind.synthesis).toBe(0);
   });
+});
+
+it("admits recurring live blockers only inside the worker workspace and publication scope", async () => {
+  const fixture = clientFixture();
+  const { instance } = await worker(fixture, { extractionMode: "outcome-grounded", autoPromote: true });
+  const terminal = (session: string, scope: { workspace: string; space?: string; creator?: string }) => ({
+    specVersion: "0.7" as const, id: session, kind: "terminal.observation", title: "Tool result",
+    at: { t: 123, worldDate: "2026-09-01", granularity: "beat" as const }, participants: [],
+    author: { kind: "sensor" as const, id: "sensor" }, capture: { scope, identity: { session, repo: "project-a" } },
+    changes: [{ verb: "create" as const, subject: session, nodeKind: "x.fold.activity-observation",
+      after: { observation: "tool_result", data: { status: "failed", toolName: "test", artifactId: "private-pointer" } } }],
+  });
+  const workspace = "workspace-a";
+  for (const [session, scope] of [["private", { workspace, creator: "user" }], ["space", { workspace, space: "restricted" }],
+    ["foreign", { workspace: "workspace-b" }], ["first", { workspace }]] as const) {
+    expect(await instance.scheduleEvent(terminal(session, scope))).toBe(0);
+  }
+  const second = terminal("second", { workspace });
+  expect(await instance.scheduleEvent(second)).toBe(1);
+  expect(await instance.drainJobs()).toEqual({ proposed: 1, promoted: 0 });
+  expect(await instance.scheduleEvent(second)).toBe(0);
+  expect(fixture.views[0]?.candidate.evidence.map((row) => row.eventId)).toEqual(["first", "second"]);
+  expect(JSON.stringify(fixture.views)).not.toContain("private-pointer");
+});
+
+it("publishes a repeatable correction proposal only from the authorized retained import", async () => {
+  const fixture = clientFixture();
+  const { instance, root } = await worker(fixture, { extractionMode: "outcome-grounded", autoPromote: true });
+  const path = join(root, "fixture.jsonl");
+  const correction = "Correction: preserve the reviewed schema version for existing callers.";
+  const rows = [
+    { type: "user", uuid: "request", cwd: root, sessionId: "fixture", message: { content: "Update the parser." } },
+    { type: "assistant", cwd: root, sessionId: "fixture", message: { content: [{ type: "text", text: "synthetic previous output" }] } },
+    { type: "user", uuid: "review", cwd: root, sessionId: "fixture", message: { content: correction } },
+  ];
+  await writeFile(path, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+  const { bundle } = await storeRedactedArtifact(await parseClaudeTranscript(path), join(root, "vault"));
+  const run = { ...bundle.run, projectId: "project-a", segments: bundle.run.segments.map((segment) => ({ ...segment, projectId: "project-a" })) };
+  const source = { eventId: "reviewed-import", scope: { workspace: "workspace-a" } };
+  const detail = { ...bundle, run, publicationSource: source };
+  fixture.client.transcriptRun.mockResolvedValueOnce({ ...detail, publicationSource: { ...source, scope: { workspace: "workspace-a", space: "private" } } })
+    .mockResolvedValue(detail);
+  expect(await instance.extractRun(run, source.eventId)).toMatchObject({ candidates: [], skippedReason: "run-source-mismatch" });
+  const preview = await instance.extractRun(run, source.eventId);
+  expect(preview.candidates).toMatchObject([{ content: { correction, provenance: { sourceEventIds: [source.eventId] } } }]);
+  expect(await instance.processRun(run, source.eventId, true)).toMatchObject({ proposed: 1 });
+  expect(await instance.processRun(run, source.eventId, true)).toMatchObject({ proposed: 0 });
+  expect(fixture.views[0]).toMatchObject({ status: "proposed", candidate: { id: preview.candidates[0]!.id, evidence: preview.candidates[0]!.evidence } });
+  expect(fixture.client.transcriptRun).toHaveBeenCalledWith(run.id, { publicationEventId: source.eventId });
+  expect(fixture.client.acceptMemoryCandidate).not.toHaveBeenCalled();
+});
+
+it("reopens pre-upgrade turn jobs and extracts only currently publishable canonical text", async () => {
+  const fixture = clientFixture();
+  const { instance, root } = await worker(fixture);
+  const file = join(root, "source.jsonl");
+  const text = "We decided that durable storage must retain the canonical revision.";
+  await writeFile(file, JSON.stringify({ type: "user", uuid: "message", sessionId: "fixture",
+    cwd: root, message: { content: text } }) + "\n");
+  const { bundle } = await storeRedactedArtifact(await parseClaudeTranscript(file), join(root, "vault"));
+  const turnId = bundle.chunks[0]!.turns[0]!.id;
+  const cached = { turnId, role: "user", text: "We decided that stale queued text must be published forever." };
+  await instance.coverage();
+  const store = (instance as unknown as { store: DurableWorkerJobs }).store;
+  for (const eventId of ["restricted", "waiting", "metadata-only", "wrong-turn", "eligible"]) {
+    await store.enqueue("extract-turn", eventId, { run: bundle.run, eventId,
+      messages: [{ ...cached, turnId: eventId === "wrong-turn" ? "obsolete" : turnId }] }, 100);
+  }
+  await instance.close();
+  const reopened = new TranscriptMemoryWorker({ client: fixture.client as unknown as SuperBrainClient,
+    vaultRoot: join(root, "vault"), stateRoot: join(root, "jobs") });
+  workers.push(reopened);
+  fixture.client.transcriptRun.mockImplementation(async (_id, { publicationEventId: eventId }) => eventId === "waiting" ? undefined : {
+    ...bundle, artifact: { ...bundle.artifact, stored: eventId !== "metadata-only" },
+    publicationSource: { eventId, scope: { workspace: "workspace-a", ...(eventId === "restricted" ? { creator: "another" } : {}) } },
+  });
+  expect(await reopened.drainJobs()).toMatchObject({ proposed: 1 });
+  expect(await reopened.coverage()).toMatchObject({ waiting: 1, excluded: 3 });
+  expect(fixture.client.transcriptRun).toHaveBeenCalledTimes(5);
+  expect(fixture.views.map(({ candidate }) => candidate)).toMatchObject([{ summary: text, evidence: [{ eventId: "eligible", turnId }] }]);
+});
+
+it("counts verified SDK content families across transcript imports, including renamed aliases", async () => {
+  const fixture = clientFixture();
+  const { instance, root } = await worker(fixture, { extractionMode: "outcome-grounded" });
+  const vault = join(root, "vault");
+  const rows = [
+    { type: "user", uuid: "request", sessionId: "fixture", cwd: root, message: { content: "Check the fixture." } },
+    { type: "assistant", sessionId: "fixture", cwd: root, message: { content: [
+      { type: "tool_use", id: "check", name: "Bash", input: { command: "pnpm test" } }] } },
+    { type: "user", sessionId: "fixture", cwd: root, message: { content: [
+      { type: "tool_result", tool_use_id: "check", is_error: true, content: "TypeError: fixture" }] } },
+  ];
+  async function retainedBundle(label: string) {
+    const path = join(root, label + ".jsonl");
+    await writeFile(path, rows.map((row) => JSON.stringify({ ...row, sessionId: label })).join("\n") + "\n");
+    return (await storeRedactedArtifact(await parseClaudeTranscript(path), vault)).bundle;
+  }
+  const first = await retainedBundle("first");
+  const second = await retainedBundle("second");
+  const origins = vi.fn();
+  Object.assign(fixture.client, { transcriptEvidenceOrigins: origins });
+  for (const id of ["first", "alias", "unresolved", "unverified", "wrong-reference", "second"]) {
+    const bundle = id === "first" || id === "alias" ? first : second;
+    const run = { ...bundle.run, id, artifactId: "artifact-" + id, nativeId: id, projectId: "project",
+      segments: bundle.run.segments.map((segment) => ({ ...segment, projectId: "project" })) };
+    const eventId = "import-" + id;
+    fixture.client.transcriptRun.mockResolvedValue({ ...bundle, run, artifact: { ...bundle.artifact, id: run.artifactId },
+      publicationSource: { eventId, scope: { workspace: "workspace-a" } } });
+    origins.mockImplementation(async ([reference]) => id === "unresolved" ? [] : [{
+      reference: id === "wrong-reference" ? { ...reference, runId: "different-run" } : reference,
+      verified: id !== "unverified", sourceOccurrenceId: run.artifactId,
+      independenceKey: `transcript-source-family-v1:${run.source}:${bundle.artifact.sha256}`,
+    }]);
+    expect((await instance.processRun(run, eventId, true)).proposed).toBe(id === "second" ? 1 : 0);
+    expect(origins).toHaveBeenCalledWith([{ eventId, runId: id }]);
+  }
+  expect(fixture.views).toMatchObject([{ candidate: { source: "outcome-recurring-blocker",
+    content: { distinctRunCount: 2 }, evidence: [expect.objectContaining({ runId: expect.stringMatching(/^(first|alias)$/) }),
+      expect.objectContaining({ runId: "second" })] } }]);
+});
+
+it("durably queues independent hybrid work before retrying a transient recurrence origin", async () => {
+  const fixture = clientFixture();
+  let now = 10_000;
+  const { instance, root } = await worker(fixture, { now: () => now });
+  const rows = [
+    { type: "user", uuid: "request", message: { content: "We decided that durable storage must retain the canonical revision." } },
+    { type: "assistant", message: { content: [{ type: "tool_use", id: "check", name: "Bash", input: { command: "pnpm test" } }] } },
+    { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "check", is_error: true, content: "TypeError: fixture" }] } },
+    { type: "user", uuid: "review", message: { content: "Correction: keep the reviewed schema version for existing callers." } },
+  ];
+  const path = join(root, "hybrid.jsonl");
+  await writeFile(path, rows.map((row) => JSON.stringify({ ...row, sessionId: "fixture", cwd: root })).join("\n") + "\n");
+  const vaultRoot = join(root, "vault");
+  const { bundle } = await storeRedactedArtifact(await parseClaudeTranscript(path), vaultRoot);
+  const run = { ...bundle.run, projectId: "project", segments: bundle.run.segments.map((s) => ({ ...s, projectId: "project" })) };
+  const eventId = "import";
+  fixture.client.transcriptRun.mockResolvedValue({ ...bundle, run, publicationSource: { eventId, scope: { workspace: "workspace-a" } } });
+  const origin = vi.fn(async (refs: Array<{ eventId: string; runId: string; turnId?: string }>) => {
+    if (refs[0]?.turnId === undefined && now === 10_000) throw new Error("transient origin lookup");
+    return refs.map((reference) => ({ reference, verified: true, independenceKey: "family" }));
+  });
+  Object.assign(fixture.client, { transcriptEvidenceOrigins: origin });
+  await instance.processRun(run, eventId, true);
+  expect(await instance.coverage()).toMatchObject({ retry: 1 });
+  const candidates = fixture.views.map(({ candidate }) => candidate);
+  expect(candidates.map(({ source }) => source)).toContain("outcome-transcript-user-correction");
+  expect(candidates.some(({ summary }) => summary.startsWith("We decided"))).toBe(true);
+  expect(candidates.some(({ source }) => source === "outcome-recurring-blocker")).toBe(false);
+  await instance.close();
+  now += 100;
+  const reopened = new TranscriptMemoryWorker({ client: fixture.client as unknown as SuperBrainClient, vaultRoot,
+    stateRoot: join(root, "jobs"), now: () => now });
+  workers.push(reopened);
+  expect(await reopened.drainJobs()).toEqual({ proposed: 0, promoted: 0 });
+  expect(await reopened.coverage()).toMatchObject({ retry: 0, pending: 0 });
+  expect(origin.mock.calls.filter(([refs]) => refs[0]?.turnId === undefined)).toHaveLength(2);
+  expect(fixture.views.map(({ candidate }) => candidate)).toEqual(candidates);
+  expect(fixture.client.contributeMemoryCandidateEvidence).not.toHaveBeenCalled();
 });

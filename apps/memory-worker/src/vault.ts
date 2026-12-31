@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { TranscriptArtifact, TranscriptRun, TranscriptSource, TranscriptTurn } from "@_89/fold-transcript";
 import { NativeTranscriptNormalizer, nativeTextContent, visitStoredTranscriptArtifact } from "@_89/super-brain-importer";
@@ -19,7 +20,7 @@ export type VaultReadResult =
   | { readonly status: "ready"; readonly messages: readonly VaultMessage[]; readonly coverage: VaultCoverage }
   | { readonly status: "waiting"; readonly reason: "artifact-unavailable" | "key-unavailable" | "metadata-unavailable" }
   | { readonly status: "retry"; readonly reason: "decryption-failed" | "io-error" | "artifact-changing"; readonly line?: number }
-  | { readonly status: "excluded"; readonly reason: "artifact-identity-mismatch" | "artifact-integrity-mismatch" | "unsupported-parser" | "malformed-record" | "turn-identity-mismatch" | "nonregular-artifact" | "artifact-too-large"; readonly line?: number };
+  | { readonly status: "excluded"; readonly reason: "artifact-identity-mismatch" | "artifact-integrity-mismatch" | "content-not-retained" | "unsupported-parser" | "malformed-record" | "turn-identity-mismatch" | "nonregular-artifact" | "artifact-too-large"; readonly line?: number };
 
 export interface VaultReadOptions {
   readonly artifact?: TranscriptArtifact;
@@ -76,10 +77,33 @@ function isBoilerplate(text: string): boolean {
   return /^(?:You are (?:Codex|Claude)|# AGENTS\.md instructions|<permissions instructions>|<environment_context>|<collaboration_mode>|Hello memory agent)/i.test(text.trimStart().slice(0, 160));
 }
 
+function outcomeOperation(name: string, callId: string, record: Record<string, unknown>): VaultMessage["operation"] {
+  if (/^(?:apply_patch|edit|write|replace)$/i.test(name)) return { kind: "edit" };
+  const blocks = recordValue(record.message)?.content;
+  const call = Array.isArray(blocks) ? blocks.map(recordValue).find((block) => block?.type === "tool_use" && block.id === callId) : undefined;
+  let args: unknown = call?.input ?? recordValue(record.payload)?.arguments;
+  if (typeof args === "string") {
+    try { args = JSON.parse(args); } catch { return undefined; }
+  }
+  const params = recordValue(args);
+  if (!params) return undefined;
+  let checkName = name;
+  if (/^(?:bash|exec_command|shell)$/i.test(name)) {
+    const command = params.command ?? params.cmd;
+    if (typeof command !== "string") return undefined;
+    const match = /^(?:(?:pnpm|npm) (?:run )?)?(vitest|jest|pytest|tsc|typecheck|lint|build|test)(?: [a-zA-Z0-9_./:=@-]+)*$/.exec(command);
+    if (!match) return undefined;
+    checkName = match[1]!;
+  } else if (!/^(?:vitest|jest|pytest|tsc|typecheck|lint|build|test)$/i.test(name)) return undefined;
+  const key = createHash("sha256").update(JSON.stringify([name, params])).digest("hex");
+  return { kind: "check", name: checkName, key };
+}
+
 class VaultMessageProjection {
   readonly messages: VaultMessage[] = [];
   private readonly decoder: NativeTranscriptNormalizer | undefined;
   private readonly archive: NativeArchiveTurns | undefined;
+  private readonly pendingOperations = new Map<string, NonNullable<VaultMessage["operation"]>>();
   private readonly seen = new Set<string>();
   private readonly turnIds = new Set<string>();
   private readonly observedOrdinals = new Set<number>();
@@ -143,14 +167,22 @@ class VaultMessageProjection {
         ...(message.nativeId === undefined ? {} : { nativeId: message.nativeId }), evidenceKind: "message" });
     }
     for (const action of normalized.actions) {
+      if (action.kind === "call" && action.nativeId && action.name) {
+        this.pendingOperations.delete(action.nativeId);
+        const operation = outcomeOperation(action.name, action.nativeId, record);
+        if (operation) this.pendingOperations.set(action.nativeId, operation);
+        continue;
+      }
       if (action.kind !== "result") continue;
+      const operation = action.nativeId === undefined ? undefined : this.pendingOperations.get(action.nativeId);
+      if (action.nativeId !== undefined) this.pendingOperations.delete(action.nativeId);
       const result = action.result ?? "unknown";
       const text = action.text?.trim() ?? "";
       const key = action.nativeId === undefined ? undefined : JSON.stringify(["tool-result", action.nativeId, result, text]);
       if (key !== undefined && this.seen.has(key)) { this.excludedCount++; continue; }
       if (key !== undefined) this.seen.add(key);
       this.resultCount++;
-      this.messages.push({ role: "tool", evidenceKind: "tool-result", result,
+      this.messages.push({ role: "tool", evidenceKind: "tool-result", result, ...(operation === undefined ? {} : { operation }),
         text: `Tool result (${result})${action.name === undefined ? "" : `: ${action.name}`}${text.length === 0 ? "" : `\n${text}`}`, turnId,
         ...(normalized.at === undefined ? {} : { at: normalized.at }), ...(this.projectPath === undefined ? {} : { projectPath: this.projectPath }),
         ...(action.nativeId === undefined ? {} : { nativeId: action.nativeId }), ...(action.name === undefined ? {} : { toolName: action.name }) });
@@ -184,6 +216,7 @@ export function vaultPath(vaultRoot: string, run: TranscriptRun, encrypted = fal
 export async function readVaultEvidence(vaultRoot: string, run: TranscriptRun, options: VaultReadOptions): Promise<VaultReadResult> {
   const artifact = options.artifact;
   if (artifact === undefined) return { status: "waiting", reason: "metadata-unavailable" };
+  if (!artifact.stored || artifact.contentPolicy !== "redacted") return { status: "excluded", reason: "content-not-retained" };
   if (artifact.id !== run.artifactId || artifact.source !== run.source || !/^[0-9a-f]{64}$/.test(artifact.sha256)) return { status: "excluded", reason: "artifact-identity-mismatch" };
   const parserVersion = artifact.parser.version;
   if ((parserVersion !== "1" && parserVersion !== "2") || !expectedParsers(run.source).includes(artifact.parser.id)) return { status: "excluded", reason: "unsupported-parser" };

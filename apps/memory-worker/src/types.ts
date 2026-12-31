@@ -11,6 +11,8 @@ export interface VaultMessage {
   readonly result?: "success" | "failure" | "unknown";
   readonly nativeId?: string;
   readonly toolName?: string;
+  /** Matched native call metadata. Arguments and command text stay in the vault. */
+  readonly operation?: { readonly kind: "edit" } | { readonly kind: "check"; readonly name: string; readonly key: string };
 }
 
 export interface ExtractedCandidate extends MemoryCandidateInput {}

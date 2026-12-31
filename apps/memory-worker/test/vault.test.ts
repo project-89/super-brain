@@ -142,3 +142,10 @@ it("does not accept plaintext substituted for a legacy encrypted envelope", asyn
   expect(await readVaultEvidence(item.vaultRoot, item.bundle.run, { artifact: legacyArtifact, encryptionKey: key }))
     .toEqual({ status: "excluded", reason: "malformed-record", line: 1 });
 });
+
+it("honors metadata-only policy even when the vault already contains matching bytes", async () => {
+  const item = await fixture("claude-code", [{ type: "user", uuid: "u", message: { content: "Synthetic fixture" } }]);
+  const result = await readVaultEvidence(item.vaultRoot, item.bundle.run, {
+    artifact: { ...item.bundle.artifact, contentPolicy: "metadata-only", stored: false }, canonicalTurns: item.canonicalTurns });
+  expect(result).toEqual({ status: "excluded", reason: "content-not-retained" });
+});
