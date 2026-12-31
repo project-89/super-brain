@@ -1008,8 +1008,13 @@ function startEventStream(request: IncomingMessage, response: ServerResponse, de
     const tenantRemaining = (countState.tenants.get(tenantKey) ?? 1) - 1;
     if (tenantRemaining === 0) countState.tenants.delete(tenantKey); else countState.tenants.set(tenantKey, tenantRemaining);
   };
+  const isClosed = () => {
+    // The socket can be destroyed before the request/response emits "close".
+    if (!closed && (request.socket.destroyed || response.destroyed)) close();
+    return closed;
+  };
   const fail = (error: unknown) => {
-    if (closed) return;
+    if (isClosed()) return;
     const failure = asHttpError(error);
     if (failure.status >= 500) dependencies.reportError?.(error);
     response.end(`event: stream-error\ndata: ${JSON.stringify({ status: failure.status, code: failure.code, message: failure.message })}\n\n`);
@@ -1017,6 +1022,7 @@ function startEventStream(request: IncomingMessage, response: ServerResponse, de
   };
   const authorize = async () => {
     const current = await authenticate(request, dependencies);
+    if (isClosed()) return;
     if (current.principalId !== subject.principalId || current.credentialId !== subject.credentialId) {
       throw new ApiHttpError(401, "stream_identity_changed", "Event stream identity is no longer valid");
     }
@@ -1026,7 +1032,7 @@ function startEventStream(request: IncomingMessage, response: ServerResponse, de
     return access;
   };
   const write = async (frame: string) => {
-    if (closed || response.destroyed) return;
+    if (isClosed()) return;
     if (response.write(frame)) return;
     await new Promise<void>((resolve, reject) => {
       const clean = () => { clearTimeout(timer); response.off("drain", drained); response.off("close", ended); };
@@ -1037,11 +1043,12 @@ function startEventStream(request: IncomingMessage, response: ServerResponse, de
     });
   };
   const poll = async () => {
-    if (closed || polling) return;
+    if (isClosed() || polling) return;
     polling = true;
     let progressed = false;
     try {
       const access = await authorize();
+      if (access === undefined || isClosed()) return;
       const options = { ...(includeDrafts ? { includeDrafts: true } : {}), ...(kinds === undefined ? {} : { kinds }) };
       let entries: readonly FoldLogEntry[];
       let cursors: readonly (FoldDeliveryCursor | FoldIngestionCursor)[];
@@ -1059,11 +1066,11 @@ function startEventStream(request: IncomingMessage, response: ServerResponse, de
         cursors = batch.cursors;
         scannedThrough = batch.scannedThrough;
       }
-      let currentAccess = access;
       for (const [index, entry] of entries.entries()) {
-        if (closed) break;
+        if (isClosed()) return;
         // Reauthorize after every asynchronous drain before the next event leaves the process.
-        currentAccess = await authorize();
+        const currentAccess = await authorize();
+        if (currentAccess === undefined || isClosed()) return;
         if (!authorizeEventAccess(entry.event, currentAccess).allowed) continue;
         await write(`event: fold-event\ndata: ${JSON.stringify({ entry, cursor: cursors[index]! })}\n\n`);
       }
@@ -1075,8 +1082,7 @@ function startEventStream(request: IncomingMessage, response: ServerResponse, de
     } catch (error) { fail(error); }
     finally {
       polling = false;
-      // The response's close event can trail the socket; do not read another page for a gone client.
-      if (ingestion && !closed && !request.socket.destroyed) {
+      if (!isClosed() && ingestion) {
         // A scanned page may contain only denied rows. Continue on scan progress,
         // yielding between bounded pages, until the committed backlog is empty.
         if (progressed) {
@@ -1091,7 +1097,7 @@ function startEventStream(request: IncomingMessage, response: ServerResponse, de
   };
   const pollTimer = ingestion ? undefined : setInterval(() => void poll(), dependencies.eventStreamPollMs ?? DEFAULT_EVENT_STREAM_POLL_MS);
   const heartbeatTimer = setInterval(() => {
-    if (!closed && !polling && response.writableLength === 0) response.write(`: heartbeat ${Date.now()}\n\n`);
+    if (!isClosed() && !polling && response.writableLength === 0) response.write(`: heartbeat ${Date.now()}\n\n`);
   }, EVENT_STREAM_HEARTBEAT_MS);
   const lifetimeTimer = setTimeout(() => fail(new ApiHttpError(503, "stream_rotation", "Reconnect to renew the event stream")), dependencies.eventStreamMaxAgeMs ?? 15 * 60_000);
   pollTimer?.unref(); heartbeatTimer.unref(); lifetimeTimer.unref();
