@@ -51,3 +51,24 @@ describe("feedback command invariants", () => {
  });
 
 });
+
+it("counts only explicitly linked canonical outcomes and keeps usefulness actor-reported", async () => {
+  const sdk = new FoldSdk(new MemoryStore());
+  const context = memoryContext({ audience: "workspace" });
+  await sdk.recordMemory(context, stamp("claim", 100), { id: MEMORY_A, source: "fixture", audience: "workspace", applicability: { kind: "global" } });
+  await sdk.recordTaskManifest(context, stamp("task", 110), { version: 1, taskId: "task", taskVersion: "v1" });
+  await sdk.recordAttemptManifest(context, stamp("attempt", 111), { version: 1, taskId: "task", taskVersion: "v1", attemptId: "attempt",
+    startRevision: { fingerprintStatus: "available", revisionId: "rev" } });
+  const outcome = await sdk.recordTaskOutcome({ ...context, evidenceAuthority: { kind: "integration", integrationId: "ci" } },
+    stamp("check", 120), { version: 1, id: "check", taskId: "task", attemptId: "attempt", revisionId: "rev", kind: "ci",
+      observedAt: "2026-09-01T00:00:00Z", result: "success", source: { providerId: "ci", deliveryId: "delivery" } });
+  const summary = () => sdk.memoryFeedbackSummary(context.access, MEMORY_A);
+  expect(await summary()).toMatchObject({ outcomes: 0, outcomeSuccesses: 0, helpful: 0, used: 0 });
+  await sdk.recordMemoryFeedback(context, stamp("link", 130), MEMORY_A, { version: 2, recallId: "recall", memoryRevision: 0,
+    signal: "outcome", outcomeEventId: outcome.event.id, detail: "result=failure", taskId: "task", attemptId: "attempt" });
+  expect(await summary()).toMatchObject({ outcomes: 1, outcomeSuccesses: 1, outcomeFailures: 0, helpful: 0, unhelpful: 0, used: 0, reviewSuggested: false });
+  const ranking = await sdk.rankMemories(context.access, { query: "fixture" }, { descriptor: { id: "test", kind: "lexical" },
+    rank: async () => [{ memoryId: MEMORY_A, score: 0.5 }] });
+  expect(ranking.memories[0]).toMatchObject({ score: 0.5, memory: { revision: 0, currentness: { status: "current" } } });
+  expect(ranking.feedback?.items).toEqual([]);
+});

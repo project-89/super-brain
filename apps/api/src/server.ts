@@ -63,7 +63,7 @@ import {
   TRAJECTORY_OUTCOME_NODE_KIND,
   type TrajectoryEventContext,
   type TrajectoryInput,
-  taskManifestSchema, attemptManifestSchema, taskOutcomeInputSchema, taskInterventionInputSchema, TASK_EVIDENCE_NODE_KIND,
+  taskManifestSchema, attemptManifestSchema, taskOutcomeInputSchema, taskInterventionInputSchema, TASK_EVIDENCE_KINDS, TASK_EVIDENCE_NODE_KIND,
   TaskEvidenceError,
   type TaskManifest, type AttemptManifest,
 } from "@_89/fold-trajectory";
@@ -303,7 +303,7 @@ const memoryFeedbackInputSchema = z.unknown().transform((input, context) => {
 });
 const memoryFeedbackSchema = z.object({ stamp: stampSchema, input: memoryFeedbackInputSchema, ...causedByField }).strict();
 const feedbackSubjectSchema = z.object({ organizationId: z.string().min(1).max(500), workspaceId: z.string().min(1).max(500), principalId: z.string().min(1).max(500) }).strict();
-const memoryFeedbackBatchSchema = z.object({ stamp: stampSchema, expectedSubject: feedbackSubjectSchema, items: z.array(z.object({ stamp: stampSchema, memoryId: z.string().uuid(), input: memoryFeedbackInputSchema }).strict()).min(1).max(100) }).strict();
+const memoryFeedbackBatchSchema = z.object({ stamp: stampSchema, defaultTaskId: z.string().trim().min(1).max(500).optional(), expectedSubject: feedbackSubjectSchema, items: z.array(z.object({ stamp: stampSchema, memoryId: z.string().uuid(), input: memoryFeedbackInputSchema }).strict()).min(1).max(100) }).strict();
 const evaluationSourceReferenceSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("memory"), memoryId: z.string().min(1).max(300), revision: z.number().int().nonnegative().safe() }).strict(),
   z.object({ kind: z.literal("event"), eventId: z.string().min(1).max(300) }).strict(),
@@ -1346,7 +1346,7 @@ function routeCapability(resource: string | undefined, resourceId: string | unde
   return undefined;
 }
 
-function sdkSelectionForResource(resource: string | undefined, resourceId: string | undefined, method: string) {
+function sdkSelectionForResource(resource: string | undefined, resourceId: string | undefined, method: string, subresource: string | undefined, canReadTrajectories: boolean) {
   if (resource === "work-episodes" || resource === "work-episode-windows") return { kinds: ["work.episode-window-recorded", "memory.recorded", "memory.revised", "memory.forgotten", "transcript.project-recorded", "transcript.artifact-imported", "transcript.run-imported"] } as const;
   if (resource === "identities") {
     if (method === "GET" || !["alias-preview", "aliases"].includes(resourceId ?? "")) return { kinds: ["identity.revised", "transcript.project-recorded"] } as const;
@@ -1355,6 +1355,9 @@ function sdkSelectionForResource(resource: string | undefined, resourceId: strin
   // Memory writes validate cited evidence against arbitrary canonical events at append time,
   // so they load the complete authorized view rather than a memory-only selection.
   if (method !== "GET" && (resource === "memories" || resource?.startsWith("memory-") === true)) return undefined;
+  if (canReadTrajectories && resource === "memories" && method === "GET" && subresource !== undefined && decodeSegment(subresource, "memory action") === "feedback") {
+    return { kindPrefixes: ["memory.", "identity."], kinds: [TASK_EVIDENCE_KINDS.outcome] } as const;
+  }
   if (resource === "memories" || resource?.startsWith("memory-") === true || resource === "reasoning") {
     return { kindPrefixes: ["memory.", "identity."], ...(resource?.startsWith("memory-candidate") === true ? { kinds: ["transcript.project-recorded"] } : {}) } as const;
   }
@@ -1586,10 +1589,11 @@ async function handleRequest(
   }
   const provenance = (operation: "recall" | "search" | "reasoning", memories: readonly { readonly memory: { readonly id: string; readonly revision: number } }[], ranking: { readonly id: string; readonly kind: "lexical" | "semantic" | "explicit" }, provider?: { readonly id: string; readonly configRevision?: string }) => ({ version: 1 as const, recallId: randomUUID(), subject: { principalId: subject.principalId, organizationId: access.organizationId, workspaceId: access.workspaceId }, observedAt: new Date().toISOString(), operation, ranking, ...(provider === undefined ? {} : { provider }), items: memories.map(({ memory }, index) => ({ memoryId: memory.id, memoryRevision: memory.revision, rank: index + 1 })) });
   const tenant = { organizationId: access.organizationId, workspaceId };
-  const sdk = await dependencies.sdks.sdkFor(tenant, sdkSelectionForResource(resource, resourceId, method));
+  const canReadTrajectories = subject.capabilities === undefined || subject.capabilities.includes("trajectories:read");
   if (access.platformDataAccess !== true) {
     assertCredentialCapability(subject, routeCapability(resource, resourceId, method, resourceSegments[2]));
   }
+  const sdk = await dependencies.sdks.sdkFor(tenant, sdkSelectionForResource(resource, resourceId, method, resourceSegments[2], canReadTrajectories));
   if (resource === "evaluation-sources" && resourceId === "selection" && resourceSegments.length === 2) {
     if (method !== "POST") throw new ApiHttpError(405, "method_not_allowed", "Method not allowed");
     const body = evaluationSourceSelectionSchema.parse(await readJsonBody(request, maxBodyBytes));
@@ -2250,7 +2254,7 @@ async function handleRequest(
 
   if (resource === "transcript-runs" && resourceId !== undefined && resourceSegments.length === 2) {
     if (method !== "GET") throw new ApiHttpError(405, "method_not_allowed", "Method not allowed");
-    const run = await sdk.transcriptRun(access, resourceId);
+    const run = await sdk.transcriptRun(access, resourceId, url.searchParams.get("publicationEventId") ?? undefined);
     if (run === undefined) {
       throw new ApiHttpError(404, "transcript_run_unavailable", "Transcript run is unavailable");
     }
@@ -2810,7 +2814,7 @@ async function handleRequest(
     if (method !== "POST") throw new ApiHttpError(405, "method_not_allowed", "Method not allowed");
     const body = memoryFeedbackBatchSchema.parse(await readJsonBody(request, maxBodyBytes));
     if (body.expectedSubject.organizationId !== access.organizationId || body.expectedSubject.workspaceId !== access.workspaceId || body.expectedSubject.principalId !== subject.principalId) throw new ApiHttpError(409, "feedback_subject_changed", "Queued feedback belongs to a different authenticated account");
-    sendJson(response, 201, await sdk.recordMemoryFeedbackBatch(memoryContext(subject, access, undefined), body.stamp, body.items, body.expectedSubject));
+    sendJson(response, 201, await sdk.recordMemoryFeedbackBatch(memoryContext(subject, access, undefined), body.stamp, body.items, body.expectedSubject, canReadTrajectories ? body.defaultTaskId : undefined));
     return;
   }
 
@@ -2831,7 +2835,7 @@ async function handleRequest(
     }
     if (action === "feedback" && method === "GET") {
       const revision = z.coerce.number().int().nonnegative().safe().optional().parse(url.searchParams.get("revision") ?? undefined);
-      sendJson(response, 200, { summary: await sdk.memoryFeedbackSummary(access, resourceId, revision) }); return;
+      sendJson(response, 200, { summary: await sdk.memoryFeedbackSummary(access, resourceId, revision, { resolveOutcomeResults: canReadTrajectories }) }); return;
     }
     if (action !== "feedback") throw new ApiHttpError(404, "not_found", "Route not found");
     if (method !== "POST") throw new ApiHttpError(405, "method_not_allowed", "Method not allowed");

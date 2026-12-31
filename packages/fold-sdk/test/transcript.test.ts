@@ -293,3 +293,21 @@ describe("Fold SDK transcript imports", () => {
     )).rejects.toThrow(/matching ingest-authored record/);
   });
 });
+
+it.each(["transcript.artifact-imported", "transcript.chunk-imported"])("checks publication containment of %s independently of read access", async (kind) => {
+  const store = new MemoryStore();
+  const sdk = new FoldSdk(store);
+  const caller = access({ spaces: ["private"] });
+  const imported = await sdk.importTranscript(context(), bundle, { importId: "synthetic", importedAt: 1 });
+  const anchor = imported.events.find((event) => event.kind === "transcript.run-imported")!;
+  expect(await sdk.transcriptRun(caller, run.id, anchor.id)).toMatchObject({ publicationSource: { eventId: anchor.id, scope: anchor.capture.scope } });
+  expect(await sdk.transcriptRun(caller, run.id, "wrong-event")).toBeUndefined();
+  // Historical imports may have a broadly scoped run pointing at a more restricted dependency.
+  const index = store.entries.findIndex(({ event }) => event.kind === kind);
+  const entry = store.entries[index]!;
+  store.entries[index] = { ...entry, event: { ...entry.event, capture: { ...entry.event.capture,
+    scope: { ...entry.event.capture.scope, space: "private" } } } };
+  const replay = new FoldSdk(store);
+  expect(await replay.transcriptRun(caller, run.id)).toBeDefined();
+  expect(await replay.transcriptRun(caller, run.id, anchor.id)).toBeUndefined();
+});

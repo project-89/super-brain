@@ -667,8 +667,9 @@ export class SuperBrainClient {
     return this.request(this.workspacePath("identity"), {}, options);
   }
 
-  async transcriptRun(runId: string, options: RequestOptions = {}): Promise<TranscriptRunDetail | undefined> {
-    try { return await this.request(`${this.workspacePath("transcript-runs")}/${encodeURIComponent(runId)}`, {}, options); }
+  async transcriptRun(runId: string, options: RequestOptions & { readonly publicationEventId?: string } = {}): Promise<TranscriptRunDetail | undefined> {
+    const query = options.publicationEventId === undefined ? "" : `?${new URLSearchParams({ publicationEventId: options.publicationEventId })}`;
+    try { return await this.request(`${this.workspacePath("transcript-runs")}/${encodeURIComponent(runId)}${query}`, {}, options); }
     catch (error) { if (error instanceof SuperBrainApiError && error.status === 404) return undefined; throw error; }
   }
 
@@ -799,9 +800,9 @@ export class SuperBrainClient {
   recordMemoryFeedback(memoryId: string, input: MemoryFeedbackInputV2, causedBy?: readonly string[], options: MutationOptions = {}) {
     return this.request<{ readonly event: FoldEvent; readonly feedback: MemoryFeedbackRecord }>(`${this.workspacePath("memories")}/${encodeURIComponent(memoryId)}/feedback`, { method: "POST", body: JSON.stringify({ stamp: options.stamp ?? nextEventStamp(), input, ...(causedBy === undefined ? {} : { causedBy }) }) }, options);
   }
-  recordMemoryFeedbackBatch(items: readonly MemoryFeedbackBatchItem[], options: RequestOptions & { readonly stamp: EventStamp; readonly expectedSubject: AuthorizedReadSubject }): Promise<{ readonly events: readonly FoldEvent[]; readonly feedback: readonly MemoryFeedbackRecord[] }> {
+  recordMemoryFeedbackBatch(items: readonly MemoryFeedbackBatchItem[], options: RequestOptions & { readonly stamp: EventStamp; readonly expectedSubject: AuthorizedReadSubject; readonly defaultTaskId?: string }): Promise<{ readonly events: readonly FoldEvent[]; readonly feedback: readonly MemoryFeedbackRecord[] }> {
     if (items.length < 1 || items.length > 100) throw new TypeError("feedback batch requires 1 to 100 items");
-    return this.request(this.workspacePath("memory-feedback-batches"), { method: "POST", body: JSON.stringify({ stamp: options.stamp, expectedSubject: options.expectedSubject, items }) }, options);
+    return this.request(this.workspacePath("memory-feedback-batches"), { method: "POST", body: JSON.stringify({ stamp: options.stamp, expectedSubject: options.expectedSubject, defaultTaskId: options.defaultTaskId, items }) }, options);
   }
   async memoryFeedbackSummary(memoryId: string, revision?: number, options: RequestOptions = {}): Promise<MemoryFeedbackSummary> {
     const result = await this.request<{ readonly summary: MemoryFeedbackSummary }>(`${this.workspacePath("memories")}/${encodeURIComponent(memoryId)}/feedback${revision === undefined ? "" : `?revision=${revision}`}`, {}, options); return result.summary;

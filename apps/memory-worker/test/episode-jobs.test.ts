@@ -1,3 +1,4 @@
+import { makeTaskEvidenceEvent } from "@_89/fold-trajectory";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -5,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseEvent } from "@_89/fold";
 import { SuperBrainApiError, type SuperBrainClient } from "@_89/super-brain-client";
 import type { TranscriptRun } from "@_89/fold-transcript";
-import { TranscriptMemoryWorker, processingDigest, type DurableWorkerJobs, type WorkerJob } from "../src/index.js";
+import { TranscriptMemoryWorker, processingDigest, type DurableWorkerJobs, type WorkerJob, type SchedulingWindow } from "../src/index.js";
 
 const roots: string[] = [];
 const workers: TranscriptMemoryWorker[] = [];
@@ -29,7 +30,7 @@ async function fixture(count = 2) {
     ungrouped: input.sourceEventIds.map((eventId: string) => ({ eventId, reason: "insufficient_content" })),
   }));
   const client = {
-    identity: vi.fn().mockResolvedValue({ principalId: "worker-a", organizationId: "org-a", workspaceId: "workspace-a" }),
+    identity: vi.fn().mockResolvedValue({ principalId: "worker-a", organizationId: "org-a", workspaceId: "workspace" }),
     eventById: vi.fn(async (id: string) => events.find(event => event.id === id)), synthesizeEpisodeWindow, publishEpisodeWindow: vi.fn().mockResolvedValue({}),
     episodePage: vi.fn().mockResolvedValue({ items: [], total: 0 }), memoryById: vi.fn(),
     transcriptRuns: vi.fn().mockResolvedValue(runs) };
@@ -149,4 +150,72 @@ describe("durable episode publication", () => {
     expect(client.synthesizeEpisodeWindow.mock.calls[1]![0].contextEpisodeIds).toEqual([]);
     expect(client.publishEpisodeWindow).toHaveBeenCalledTimes(1); expect((await worker.coverage()).completed).toBe(1);
   });
+});
+
+function interventionEvent() {
+  return makeTaskEvidenceEvent({
+    access: { principalId: "reviewer", workspaceId: "workspace", workspaceRole: "member", spaceRoles: {} },
+    author: { id: "reviewer", kind: "human" }, capture: { scope: { workspace: "workspace" },
+      identity: { principal: "reviewer", workspace: "workspace", repo: "project-a" } },
+  }, { id: "intervention", t: 10, worldDate: "2026-09-15" }, { recordType: "intervention",
+    authority: { kind: "human", principalId: "reviewer" }, input: { version: 1, id: "correction",
+      taskId: "task", attemptId: "attempt", kind: "rejection", sourceEventId: "decision", observedAt: "2026-09-15T00:00:00Z" } });
+}
+
+it("preserves the pre-intervention policy for open windows and pending publication retries", async () => {
+  const { worker, open, client, events, at } = await fixture();
+  const policy = processingDigest({ scheduler: "episode-window-v1", audience: "workspace", every: 2,
+    elapsedMs: 300_000, capacity: 200, enabled: true, publication: "content-limited-v1", sourceKinds: [
+      "transcript.run-imported", "terminal.observation", "trajectory.recorded", "memory.recorded", "memory.revised",
+      "trajectory.outcome-recorded", "transcript.derivation-chunk-recorded", "transcript.chunk-imported",
+    ] });
+  await worker.scheduleEvent(events[0]!, "1");
+  expect(await worker.schedulingCoverage()).toMatchObject([{ policy, openSources: 1 }]);
+  await worker.close();
+  const resumed = open();
+  const intervention = interventionEvent();
+  events.push(intervention);
+  expect(await resumed.scheduleEvent(intervention, "2")).toBe(1);
+  expect(await resumed.schedulingCoverage()).toMatchObject([{ policy, through: "2", openSources: 1, excludedSources: 1 }]);
+  expect(await resumed.queueEpisodeSources([intervention.id], "project-a")).toMatchObject({ eligible: false });
+  await expect(resumed.queueEpisodeSources([intervention.id], "project-a", true)).rejects.toThrow("queue refused");
+  await resumed.scheduleEvent(events[1]!, "3");
+  client.publishEpisodeWindow.mockRejectedValueOnce(new Error("lost response"));
+  await resumed.drainModelJobs();
+  expect(client.synthesizeEpisodeWindow.mock.calls[0]![0].sourceEventIds).toEqual(["event-0", "event-1"]);
+  expect(await active(resumed)).toContainEqual(expect.objectContaining({ kind: "episode", state: "retry",
+    payload: expect.objectContaining({ window: expect.objectContaining({ policy }) }) }));
+  await resumed.close();
+  at(10_000);
+  await open().drainModelJobs();
+  expect(client.synthesizeEpisodeWindow).toHaveBeenCalledTimes(1);
+  expect(client.publishEpisodeWindow).toHaveBeenCalledTimes(2);
+});
+
+
+it("rechecks the episode source allowlist before retrying a saved preparation", async () => {
+  const { worker, open, at, client, events } = await fixture(1);
+  const intervention = interventionEvent();
+  events.push(intervention);
+  await worker.scheduleEvent(events[0]!, "1");
+  client.publishEpisodeWindow.mockRejectedValueOnce(new Error("lost response"));
+  await worker.drainModelJobs();
+  const [job] = await active(worker);
+  const payload = job!.payload as { window: SchedulingWindow; episode: Awaited<ReturnType<typeof client.synthesizeEpisodeWindow>> };
+  const { id: _id, ...identity } = payload.window;
+  const digest = processingDigest(intervention);
+  const prior = { ...identity, sources: [{ eventId: intervention.id, sourceTime: intervention.at.t, digest, sequence: "1" }] };
+  const window = { ...prior, id: processingDigest(prior) };
+  const episode = { ...payload.episode, windowId: window.id, sources: [{ eventId: intervention.id, sha256: digest }],
+    ungrouped: [{ eventId: intervention.id, reason: "insufficient_content" }] };
+  // Seed a retry with a consistent window and saved output, as an older scheduler could have persisted.
+  const store = (worker as unknown as { store: DurableWorkerJobs }).store;
+  await store.put({ ...job!, payload: { window, anchor: intervention, episode } });
+  await worker.close();
+  at(10_000);
+  const resumed = open();
+  await resumed.drainModelJobs();
+  expect(await resumed.coverage()).toMatchObject({ excluded: 1, retry: 0 });
+  expect(client.synthesizeEpisodeWindow).toHaveBeenCalledTimes(1);
+  expect(client.publishEpisodeWindow).toHaveBeenCalledTimes(1);
 });

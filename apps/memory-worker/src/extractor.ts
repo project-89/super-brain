@@ -1,18 +1,27 @@
-import { createHash } from "node:crypto";
+import { deterministicCandidateId, projectFor, timestampFor } from "./extraction-source.js";
+export { deterministicCandidateId } from "./extraction-source.js";
 
 import type { FoldEvent, JsonValue } from "@_89/fold";
 import type { TranscriptRun } from "@_89/fold-transcript";
 
 import type { ExtractedCandidate, VaultMessage } from "./types.js";
+import {
+  extractOutcomeGroundedTranscriptCandidates,
+  OUTCOME_EXTRACTOR,
+} from "./outcome-extractor.js";
 
 export const RULE_EXTRACTOR = { kind: "rule", id: "durable-transcript-memory", version: "2" } as const;
 export const LIVE_EXTRACTOR = { kind: "rule", id: "live-structured-memory", version: "2" } as const;
 
-/** Explicit v2 extractor contract: provenance locates a claim but is not its meaning.
+/** Explicit v2/v3 extractor contract: provenance locates a claim but is not its meaning.
  * Unknown/custom extractor payloads require exact content equality. */
 export function extractedClaimContent(candidate: Pick<ExtractedCandidate, "content" | "source" | "extractor">): JsonValue {
   const content = candidate.content;
   if (content === null || typeof content !== "object" || Array.isArray(content)) return content;
+  if (candidate.extractor.kind === "rule" && candidate.extractor.id === OUTCOME_EXTRACTOR.id && candidate.extractor.version === OUTCOME_EXTRACTOR.version) {
+    const { provenance: _provenance, ...claim } = content;
+    return claim;
+  }
   if (candidate.extractor.kind !== "rule" || candidate.extractor.version !== "2") return content;
   if (candidate.extractor.id === RULE_EXTRACTOR.id && candidate.source === "transcript-rule") {
     const { runId: _run, turnId: _turn, ...claim } = content;
@@ -48,36 +57,6 @@ function tags(body: string, name: string): string[] {
   return [...body.matchAll(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`, "gi"))]
     .flatMap((match) => match[1] === undefined ? [] : [decodeXml(match[1])])
     .filter(Boolean);
-}
-
-export function deterministicCandidateId(timestamp: number, identity: string): string {
-  const digest = createHash("sha256").update(identity).digest();
-  const bytes = new Uint8Array(16);
-  let remaining = Math.max(0, Math.min(0xffffffffffff, Math.floor(timestamp)));
-  for (let index = 5; index >= 0; index -= 1) {
-    bytes[index] = remaining & 0xff;
-    remaining = Math.floor(remaining / 256);
-  }
-  bytes.set(digest.subarray(0, 10), 6);
-  bytes[6] = (bytes[6]! & 0x0f) | 0x70;
-  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
-
-function projectFor(run: TranscriptRun, at: string | undefined): string | undefined {
-  if (run.cwd?.includes("/.claude-mem/observer-sessions") === true) return undefined;
-  if (at === undefined) return run.projectId;
-  const matching = run.segments
-    .filter((segment) => segment.startedAt === undefined || segment.startedAt <= at)
-    .filter((segment) => segment.endedAt === undefined || at < segment.endedAt)
-    .at(-1);
-  return matching?.projectId ?? run.projectId;
-}
-
-function timestampFor(run: TranscriptRun, message: VaultMessage): number {
-  const parsed = Date.parse(message.at ?? run.startedAt ?? "");
-  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 function evidence(run: TranscriptRun, runEventId: string, message: VaultMessage) {
@@ -163,16 +142,23 @@ function durableStatements(run: TranscriptRun, runEventId: string, message: Vaul
   });
 }
 
+export type MemoryExtractionMode = "hybrid" | "outcome-grounded" | "legacy";
+
 export function extractMemoryCandidates(
   run: TranscriptRun,
   runEventId: string,
   messages: readonly VaultMessage[],
   proposalBudget = 25,
+  options: { readonly mode?: MemoryExtractionMode } = {},
 ): ExtractedCandidate[] {
   if (!Number.isInteger(proposalBudget) || proposalBudget < 1 || proposalBudget > 500) {
     throw new TypeError("proposalBudget must be an integer within [1, 500]");
   }
-  const candidates: ExtractedCandidate[] = [];
+  const mode = options.mode ?? "hybrid";
+  const outcomeCandidates = mode === "legacy" ? [] : extractOutcomeGroundedTranscriptCandidates(run, runEventId, messages);
+  if (mode === "outcome-grounded") return outcomeCandidates;
+
+  const candidates: ExtractedCandidate[] = [...outcomeCandidates];
   // Budgets govern job dispatch, never how much of the source is examined.
   // Scope/evidence consolidation happens once, at the worker boundary.
   for (const message of messages) {

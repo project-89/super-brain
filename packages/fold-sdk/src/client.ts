@@ -2,6 +2,7 @@ import { BoundedCache, serializedCost, immutable, sha256 } from "./cache.js";
 import { MEMORY_CHECKPOINT_VERSION, encodeMemoryCheckpoint, decodeMemoryCheckpoint } from "./checkpoint.js";
 import {
   fold,
+  compareEventKeys,
   continueFold,
   forkAt,
   parseEvent,
@@ -343,6 +344,20 @@ function derivationTimestamp(events: readonly FoldEvent[]): number {
   return lastDerivationAt;
 }
 
+function validateStoredEvent(raw: FoldEvent): FoldEvent {
+  const event = parseEvent(raw);
+  validateMemoryEnvelope(event);
+  memoryFeedbackRecordsFromEvent(event);
+  validateMemoryCandidateEnvelope(event);
+  validateTrajectoryEnvelope(event);
+  validateActivityEventEnvelope(event);
+  validateIntentionEventEnvelope(event);
+  validateTranscriptEventEnvelope(event);
+  identityRecordFromEvent(event);
+  episodeWindowFromEvent(event);
+  return event;
+}
+
 export class FoldSdk {
   private queue: Promise<void> = Promise.resolve();
   private storedEntries: FoldLogEntry[] | undefined;
@@ -519,16 +534,7 @@ export class FoldSdk {
       validateStatus(entry.status);
       const prior = this.store.immutableEventReferences === true ? this.validatedStoredEvents.get(entry.event) : undefined;
       if (prior !== undefined) return { event: prior, status: entry.status };
-      const event = parseEvent(entry.event);
-      validateMemoryEnvelope(event);
-      memoryFeedbackRecordsFromEvent(event);
-      validateMemoryCandidateEnvelope(event);
-      validateTrajectoryEnvelope(event);
-      validateActivityEventEnvelope(event);
-      validateIntentionEventEnvelope(event);
-      validateTranscriptEventEnvelope(event);
-      identityRecordFromEvent(event);
-      episodeWindowFromEvent(event);
+      const event = validateStoredEvent(entry.event);
       const parsed = immutable({ event, status: entry.status });
       const bytes = serializedCost(parsed); snapshotBytes += bytes;
       if (this.store.immutableSnapshots === true) this.validatedEntries.set(entry, { entry: parsed, bytes });
@@ -1009,6 +1015,7 @@ export class FoldSdk {
   transcriptRun(
     access: FoldSdkAccessContext,
     runId: string,
+    publicationEventId?: string,
   ): Promise<TranscriptRunDetail | undefined> {
     return this.enqueue(async () => {
       const catalog = await this.transcriptProjection(access);
@@ -1016,18 +1023,41 @@ export class FoldSdk {
       if (run === undefined) return undefined;
       const artifact = catalog.artifacts.get(run.artifactId);
       if (artifact === undefined) throw new FoldSdkError(`transcript run ${runId} has no artifact`);
+      const chunks = catalog.chunksByRun.get(run.id) ?? [];
+      let publicationSource: TranscriptRunDetail["publicationSource"];
+      if (publicationEventId !== undefined) {
+        const entries = await this.entriesForAccess(access, { include: "canon" });
+        const anchor = entries.find(({ event }) => event.id === publicationEventId)?.event;
+        if (!anchor || anchor.kind !== "transcript.run-imported" || anchor.capture.scope.creator !== undefined ||
+          !transcriptRecordsFromEvent(anchor).some((item) => item.recordType === "run" && item.run.id === runId)) return undefined;
+        const needed = new Set(chunks.map((chunk) => chunk.sequence));
+        let artifactContained = false;
+        for (const { event } of entries) {
+          const scope = event.capture.scope;
+          if (scope.workspace !== anchor.capture.scope.workspace || scope.creator !== undefined ||
+            (scope.space !== undefined && scope.space !== anchor.capture.scope.space)) continue;
+          if (event.kind !== "transcript.artifact-imported" && event.kind !== "transcript.chunk-imported") continue;
+          for (const item of transcriptRecordsFromEvent(event)) {
+            if (item.recordType === "artifact" && item.artifact.id === run.artifactId) artifactContained = true;
+            if (item.recordType === "chunk" && item.chunk.runId === runId) needed.delete(item.chunk.sequence);
+          }
+        }
+        if (!artifactContained || needed.size > 0) return undefined;
+        publicationSource = { eventId: anchor.id, scope: anchor.capture.scope };
+      }
       const projectIds = new Set([
         ...(run.projectId === undefined ? [] : [run.projectId]),
         ...run.segments.flatMap((segment) => segment.projectId ?? []),
       ]);
       return {
+        ...(publicationSource === undefined ? {} : { publicationSource }),
         run,
         artifact,
-        projects: [...projectIds].flatMap((projectId) => {
+        projects: publicationSource ? [] : [...projectIds].flatMap((projectId) => {
           const project = catalog.projects.get(projectId);
           return project === undefined ? [] : [project];
         }),
-        chunks: catalog.chunksByRun.get(run.id) ?? [],
+        chunks,
       };
     });
   }
@@ -1249,7 +1279,8 @@ export class FoldSdk {
         const turn = reference.turnId === undefined ? undefined : (catalog.chunksByRun.get(run.id) ?? []).flatMap((chunk) => chunk.turns).find(({ id }) => id === reference.turnId);
         if (reference.turnId !== undefined && turn === undefined) return [];
         const sourceOccurrenceId = run.interpretation?.sourceOccurrenceId ?? run.artifactId;
-        const original = catalog.artifacts.get(run.interpretation?.sourceArtifactId ?? run.artifactId)!;
+        const original = catalog.artifacts.get(run.interpretation?.sourceArtifactId ?? run.artifactId);
+        if (!original) return [];
         // A caller-selected artifact ID or renamed source path cannot create independent corroboration.
         // This is conservative content-family equivalence, distinct from a witnessed live occurrence.
         const independenceKey = `transcript-source-family-v1:${original.source}:${original.sha256}`;
@@ -2076,6 +2107,7 @@ export class FoldSdk {
   }
 
   private validateFeedbackOutcome(access: FoldSdkAccessContext, input: MemoryFeedbackInputV2, memory: PersonalMemory, events: readonly FoldEvent[]): void {
+    if (input.taskId === undefined && input.attemptId === undefined && input.outcomeEventId === undefined) return;
     const contained = events.filter((source) => authorizeEventAccess(source, access).allowed && (source.capture.scope.creator === undefined || (memory.audience === "personal" && source.capture.scope.creator === memory.creatorId)) && (source.capture.scope.space === undefined || source.capture.scope.space === memory.spaceId));
     if (input.taskId !== undefined || input.attemptId !== undefined) {
       const state = rebuildTaskEvidence(contained);
@@ -2090,6 +2122,21 @@ export class FoldSdk {
     if (!outcomes.some((record) => record.recordType === "outcome" && (input.taskId === undefined || record.input.taskId === input.taskId) && (input.attemptId === undefined || record.input.attemptId === input.attemptId))) throw new FoldSdkAccessError("feedback outcome must reference a matching canonical task outcome");
   }
 
+  private feedbackInputWithDefaultTask(access: FoldSdkAccessContext, input: MemoryFeedbackInputV2, memory: PersonalMemory, events: readonly FoldEvent[], defaultTaskId?: string): MemoryFeedbackInputV2 {
+    if (input.taskId === undefined && defaultTaskId !== undefined) {
+      const withTask = { ...input, taskId: defaultTaskId };
+      try {
+        this.validateFeedbackOutcome(access, withTask, memory, events);
+        return withTask;
+      } catch (error) {
+        // A readable recall task may be outside this memory's audience or space.
+        if (!(error instanceof FoldSdkAccessError || error instanceof TaskEvidenceError)) throw error;
+      }
+    }
+    this.validateFeedbackOutcome(access, input, memory, events);
+    return input;
+  }
+
   recordMemoryFeedback(context: EpistemicEventContext, stamp: EpistemicEventStamp, memoryId: string, input: MemoryFeedbackInput, causedBy?: readonly string[]): Promise<MemoryFeedbackResult> {
     return this.command(context.access, "recordMemoryFeedback", stamp.id, { context, stamp, memoryId, input, causedBy }, async () => {
       const normalized = normalizeMemoryFeedbackInputV2(input);
@@ -2102,29 +2149,54 @@ export class FoldSdk {
     });
   }
 
-  recordMemoryFeedbackBatch(context: EpistemicEventContext, stamp: EpistemicEventStamp, items: readonly { readonly stamp: EpistemicEventStamp; readonly memoryId: string; readonly input: MemoryFeedbackInputV2 }[], expectedSubject: { readonly principalId: string; readonly organizationId: string; readonly workspaceId: string }): Promise<{ readonly events: readonly FoldEvent[]; readonly feedback: readonly MemoryFeedbackRecord[] }> {
+  recordMemoryFeedbackBatch(context: EpistemicEventContext, stamp: EpistemicEventStamp, items: readonly { readonly stamp: EpistemicEventStamp; readonly memoryId: string; readonly input: MemoryFeedbackInputV2 }[], expectedSubject: { readonly principalId: string; readonly organizationId: string; readonly workspaceId: string }, defaultTaskId?: string): Promise<{ readonly events: readonly FoldEvent[]; readonly feedback: readonly MemoryFeedbackRecord[] }> {
     if (expectedSubject.principalId !== context.access.principalId || expectedSubject.organizationId !== context.access.organizationId || expectedSubject.workspaceId !== context.access.workspaceId) throw new FoldSdkAccessError("feedback subject changed");
-    return this.command(context.access, "recordMemoryFeedbackBatch", stamp.id, { context, stamp, items, expectedSubject }, async () => {
+    return this.command(context.access, "recordMemoryFeedbackBatch", stamp.id, { context, stamp, items, expectedSubject, ...(defaultTaskId === undefined ? {} : { defaultTaskId }) }, async () => {
       if (items.length < 1 || items.length > 100 || new Set(items.map((item) => item.stamp.id)).size !== items.length) throw new FoldSdkError("feedback batch requires 1 to 100 distinct event IDs");
       const current = await this.memoryProjection(context.access);
       const events = items.map((item) => {
         const input = normalizeMemoryFeedbackInputV2(item.input);
         const memory = this.feedbackMemory(current.projection, context.access, item.memoryId, input.memoryRevision);
-        this.validateFeedbackOutcome(context.access, input, memory, current.events);
-        return makeMemoryFeedbackEvent(this.feedbackContext(context, memory), item.stamp, memory, input);
+        const scopedInput = this.feedbackInputWithDefaultTask(context.access, input, memory, current.events, defaultTaskId);
+        return makeMemoryFeedbackEvent(this.feedbackContext(context, memory), item.stamp, memory, scopedInput);
       });
       await this.commitEntryBatch(context.access, events.map((event) => ({ event, status: "canon" })));
       return { events, feedback: events.flatMap(memoryFeedbackRecordsFromEvent) };
     });
   }
 
-  memoryFeedbackSummary(access: FoldSdkAccessContext, memoryId: string, revision?: number) {
+  private async memoryOnlyFeedbackProjection(access: FoldSdkAccessContext) {
+    validateAccessContext(access);
+    // A journal store can supply a full snapshot. Filter before decoding any source payload.
+    const { entries } = await this.store.read({ missing: "empty" });
+    const events = entries.filter(({ status, event }) => status === "canon" && event.kind.startsWith("memory."))
+      .map(({ event }) => validateStoredEvent(event))
+      .filter((event) => authorizeEventAccess(event, access).allowed)
+      .sort(compareEventKeys);
+    return { events, projection: rebuildMemories(events) };
+  }
+
+  memoryFeedbackSummary(access: FoldSdkAccessContext, memoryId: string, revision?: number, options: { resolveOutcomeResults?: boolean } = {}) {
     return this.enqueue(async () => {
-      const current = await this.memoryProjection(access);
+      const current = options.resolveOutcomeResults === false
+        ? await this.memoryOnlyFeedbackProjection(access)
+        : await this.memoryProjection(access);
       const active = recallProjectedMemoryById(current.projection, access, memoryId);
       if (!active) throw new PersonalMemoryUnavailableError(memoryId);
       const memory = this.feedbackMemory(current.projection, access, memoryId, revision ?? active.revision);
-      return summarizeMemoryFeedback(current.events.flatMap(memoryFeedbackRecordsFromEvent), memoryId, memory.revision);
+      const feedback = current.events.flatMap(memoryFeedbackRecordsFromEvent).filter((row) => row.memoryId === memoryId);
+      if (options.resolveOutcomeResults === false) return summarizeMemoryFeedback(feedback, memoryId, memory.revision);
+      const linkedIds = new Set(feedback.flatMap((row) => "version" in row && row.memoryRevision === memory.revision &&
+        row.signal === "outcome" && row.outcomeEventId !== undefined ? [row.outcomeEventId] : []));
+      const outcomeResults = new Map<string, "success" | "failure" | "unknown">();
+      // memoryProjection supplies only canonical events authorized for this access context.
+      for (const event of current.events) {
+        if (!linkedIds.has(event.id) || event.kind !== TASK_EVIDENCE_KINDS.outcome) continue;
+        for (const record of taskEvidenceRecordsFromEvent(event)) {
+          if (record.recordType === "outcome") outcomeResults.set(event.id, record.input.result);
+        }
+      }
+      return summarizeMemoryFeedback(feedback, memoryId, memory.revision, { outcomeResults });
     });
   }
 

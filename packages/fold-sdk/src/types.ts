@@ -324,6 +324,8 @@ export interface TranscriptRunFilters {
 }
 
 export interface TranscriptRunDetail {
+  /** Present only on a read that verified the run, artifact and chunks for this audience. */
+  readonly publicationSource?: { readonly eventId: string; readonly scope: FoldEvent["capture"]["scope"] };
   readonly run: TranscriptRun;
   readonly artifact: TranscriptArtifact;
   readonly projects: readonly TranscriptProject[];

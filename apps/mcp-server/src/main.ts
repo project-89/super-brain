@@ -34,7 +34,7 @@ if (source !== "codex" && source !== "claude-code" && source !== "hermes") throw
 const capture = captureUrl === undefined || captureToken === undefined ? undefined : new CaptureBridge({ baseUrl: captureUrl, token: captureToken, source,
   ...(process.env.SUPER_BRAIN_SESSION_ID === undefined ? {} : { sessionId: process.env.SUPER_BRAIN_SESSION_ID }),
   ...(process.env.SUPER_BRAIN_PROJECT_ROOT === undefined ? {} : { cwd: process.env.SUPER_BRAIN_PROJECT_ROOT }) });
-const server = createSuperBrainMcpServer({ api, telemetry: outbox, workspaceId, ...(defaultProjectIds === undefined ? {} : { defaultProjectIds }), ...(capture === undefined ? {} : { capture }) });
+const server = createSuperBrainMcpServer({ api, telemetry: outbox, workspaceId, ...(process.env.SUPER_BRAIN_SESSION_ID === undefined ? {} : { sessionId: process.env.SUPER_BRAIN_SESSION_ID }), ...(defaultProjectIds === undefined ? {} : { defaultProjectIds }), ...(capture === undefined ? {} : { capture }) });
 const timer = setInterval(() => { void outbox.flush({ maxBatches: 10 }).catch(() => undefined); }, 5000);
 timer.unref();
 let closing = false;

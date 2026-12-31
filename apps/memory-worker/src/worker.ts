@@ -6,14 +6,22 @@ import { episodeWindowInputSchema, memoryLogRecordsFromEvent, type EpisodeWindow
 import { transcriptDerivationChunkSchema, transcriptRecordsFromEvent, type TranscriptRun } from "@_89/fold-transcript";
 import { trajectoryLogRecordsFromEvent } from "@_89/fold-trajectory";
 import { SuperBrainApiError, SuperBrainClient, type EventStamp } from "@_89/super-brain-client";
-import { deterministicCandidateId, extractedClaimContent, extractLiveMemoryCandidates, extractMemoryCandidates, RULE_EXTRACTOR } from "./extractor.js";
+import { deterministicCandidateId, extractedClaimContent, extractLiveMemoryCandidates, extractMemoryCandidates, RULE_EXTRACTOR, type MemoryExtractionMode } from "./extractor.js";
+import {
+  extractFailureObservationsFromEvent,
+  extractFailureObservationsFromTranscript,
+  extractOutcomeGroundedEventCandidates,
+  extractOutcomeGroundedTranscriptCandidates,
+  OUTCOME_EXTRACTOR,
+  RecurringBlockerTracker,
+} from "./outcome-extractor.js";
 import { DurableWorkerJobs, jobDigest, ProcessingBackpressureError, processingDigest, workerJobNamespace, type ProcessingCoverage, type WorkerJob, type WorkerJobState } from "./jobs.js";
 import type { ExtractedCandidate, RunExtraction, VaultMessage } from "./types.js";
 import { readVaultEvidence } from "./vault.js";
 import { verifiedTaskAcceptance } from "./authority.js";
 import { publishWorkerProcessingStatus, type WorkerProcessingStatus } from "./status.js";
 import { DurableWindowScheduler, readSchedulingCoverage, validateSchedulingWindow, type SchedulingWindow } from "./scheduler.js";
-import { MEMORY_WORKER_EVENT_KINDS } from "./subscription.js";
+import { EPISODE_SOURCE_KINDS, isEpisodeSourceKind, MEMORY_WORKER_EVENT_KINDS } from "./subscription.js";
 
 export interface WorkerOptions {
   readonly client: SuperBrainClient;
@@ -25,6 +33,8 @@ export interface WorkerOptions {
   readonly maxCandidatesPerRun?: number;
   readonly audience?: "personal" | "workspace";
   readonly spaceId?: string;
+  /** Extraction strategy: "hybrid" combines outcome-grounded transitions with structured transcript extraction; "outcome-grounded" rejects ungrounded prose. */
+  readonly extractionMode?: MemoryExtractionMode;
   readonly autoPromote?: boolean;
   readonly continuousCognition?: boolean;
   readonly cognitionEveryEvents?: number;
@@ -88,8 +98,8 @@ export function consolidateCandidateEvidence(inputs: readonly ExtractedCandidate
   return [...grouped.values()];
 }
 interface ProposalPayload { readonly candidate: ExtractedCandidate; readonly witnessEvent?: FoldEvent; readonly trajectoryEvent?: FoldEvent; readonly stamps?: Readonly<Record<string, EventStamp>> }
-interface RunPayload { readonly run: TranscriptRun; readonly eventId: string }
-interface TurnPayload extends RunPayload { readonly messages: readonly VaultMessage[] }
+interface RunPayload { readonly run: TranscriptRun; readonly eventId: string; readonly mode?: MemoryExtractionMode }
+type TurnPayload = RunPayload & ({ readonly turnId: string } | { readonly messages: readonly VaultMessage[] });
 interface SynthesisPayload {
   readonly prompt: (typeof PROMPTS)[number]; readonly memories: readonly PersonalMemory[];
   readonly providerId: string; readonly providerRevision: string;
@@ -143,6 +153,7 @@ export class TranscriptMemoryWorker {
   private episodeScheduler: DurableWindowScheduler | undefined;
   private readonly evidenceTimes = new Map<string, number>();
   private readonly sourceOrigins = new Map<string, string>();
+  private readonly blockerTracker = new RecurringBlockerTracker();
   private readonly now: () => number;
   constructor(private readonly options: WorkerOptions) {
     this.now = options.now ?? Date.now;
@@ -221,14 +232,43 @@ export class TranscriptMemoryWorker {
     return admitted;
   }
   async extractRun(run: TranscriptRun, runEventId: string): Promise<RunExtraction> {
-    const detail = await this.options.client.transcriptRun(run.id);
-    if (detail === undefined) return { run, source: run.source, candidates: [], skippedReason: "canonical run metadata unavailable" };
+    const result = await this.readRunEvidence(run, runEventId);
+    if (result.status !== "ready") return { run, source: run.source, candidates: [], skippedReason: result.reason };
+    const mode = this.options.extractionMode ?? "hybrid";
+    const candidates = extractMemoryCandidates(run, runEventId, result.messages, this.options.maxCandidatesPerRun ?? 25, { mode })
+      .map((candidate) => this.resolveCandidate(candidate));
+    return { run, source: run.source, candidates };
+  }
+
+  private async readRunEvidence(run: TranscriptRun, eventId: string) {
+    const detail = await this.options.client.transcriptRun(run.id, { publicationEventId: eventId });
+    if (!detail) return { status: "waiting", reason: "canonical-artifact-metadata-unavailable" } as const;
+    const source = detail.publicationSource;
+    const subject = this.statusSubject ?? await this.options.client.identity();
+    if (!source || source.eventId !== eventId || source.scope.workspace !== subject.workspaceId ||
+      source.scope.creator !== undefined || (source.scope.space !== undefined && source.scope.space !== this.options.spaceId) ||
+      processingDigest(detail.run) !== processingDigest(run)) {
+      return { status: "excluded", reason: "run-source-mismatch" } as const;
+    }
     const result = await readVaultEvidence(this.options.vaultRoot, run, { artifact: detail.artifact,
       canonicalTurns: detail.chunks.flatMap(({ turns }) => turns),
       ...(this.options.vaultEncryptionKey === undefined ? {} : { encryptionKey: this.options.vaultEncryptionKey }) });
-    if (result.status !== "ready") return { run, source: run.source, candidates: [], skippedReason: result.reason };
-    return { run, source: run.source, candidates: extractMemoryCandidates(run, runEventId, result.messages).map((candidate) => this.resolveCandidate(candidate)) };
+    return { ...result, detail };
   }
+  private async requireRunEvidence(run: TranscriptRun, eventId: string) {
+    const result = await this.readRunEvidence(run, eventId);
+    if (result.status === "ready") return result;
+    if (result.status === "retry") throw new Error(result.reason);
+    throw new JobDisposition(result.status, result.reason);
+  }
+
+  private async readRunTurns(run: TranscriptRun, eventId: string) {
+    const result = await this.requireRunEvidence(run, eventId);
+    const turns = new Map<string, VaultMessage[]>(result.coverage.turnIds.map((id) => [id, []]));
+    for (const message of result.messages) turns.get(message.turnId)!.push(message);
+    return turns;
+  }
+
   async propose(candidates: readonly ExtractedCandidate[]): Promise<number> {
     await this.enqueueCandidates(candidates); return (await this.drainJobs()).proposed;
   }
@@ -263,28 +303,31 @@ export class TranscriptMemoryWorker {
       if (currentKey !== identity) continue; // A human correction changed the claim; propose new evidence for review.
       existing = view; memory = current; break;
     }
-    let proposed = 0;
-    if (existing === undefined) {
-      if (views.some((view) => view.candidate.id === candidate.id)) {
-        candidate = { ...candidate, id: deterministicCandidateId(job.createdAt, `${job.id}:separate-claim`) };
-        const jobs = await this.jobs();
-        await jobs.put({ ...(await jobs.get(job.id))!, payload: { ...job.payload as ProposalPayload, candidate }, updatedAt: this.now() });
-      }
-      await this.options.client.proposeMemoryCandidate({ ...candidate, evidence: candidate.evidence.slice(0, 100) }, undefined, { stamp: await this.stamp(job, "proposal", minimumSourceTime) });
-      proposed = 1;
-      existing = (await this.candidateViews()).find((view) => view.candidate.id === candidate.id);
-      if (existing === undefined) throw new Error("Proposed candidate is not yet visible");
-    }
-    let known = existing.candidate.evidence;
-    if (existing.status === "accepted" && existing.decision?.kind === "accepted") {
+    let known = existing?.candidate.evidence ?? [];
+    if (existing?.status === "accepted" && existing.decision?.kind === "accepted") {
       memory = await this.options.client.memoryById(existing.decision.memoryId);
       if (memory === undefined || memory.currentness?.status === "superseded") throw new JobDisposition("excluded", "accepted-memory-inactive");
       if (candidateKey({ ...candidate, ...memory, extractor: candidate.extractor }, memory.creatorId) !== identity) throw new Error("accepted-memory-claim-changed");
       known = memory.evidence ?? [];
     }
+    // Finish the retryable origin read before committing a proposal. Otherwise a
+    // retry sees the proposal as already present and never counts the first write.
     const evidenceCoverage = await this.resolveEvidenceCoverage([...known, ...candidate.evidence]);
     const jobs = await this.jobs(); const currentJob = (await jobs.get(job.id))!;
     await jobs.put({ ...currentJob, payload: { ...currentJob.payload as ProposalPayload, evidenceCoverage }, updatedAt: this.now() });
+    let proposed = 0;
+    if (existing === undefined) {
+      if (views.some((view) => view.candidate.id === candidate.id)) {
+        candidate = { ...candidate, id: deterministicCandidateId(job.createdAt, `${job.id}:separate-claim`) };
+        const latest = (await jobs.get(job.id))!;
+        await jobs.put({ ...latest, payload: { ...latest.payload as ProposalPayload, candidate }, updatedAt: this.now() });
+      }
+      await this.options.client.proposeMemoryCandidate({ ...candidate, evidence: candidate.evidence.slice(0, 100) }, undefined, { stamp: await this.stamp(job, "proposal", minimumSourceTime) });
+      proposed = 1;
+      existing = (await this.candidateViews()).find((view) => view.candidate.id === candidate.id);
+      if (existing === undefined) throw new Error("Proposed candidate is not yet visible");
+      known = existing.candidate.evidence;
+    }
     const keys = new Set(known.map(evidenceKey));
     const additions = candidate.evidence.filter((item) => !keys.has(evidenceKey(item)));
     for (let offset = 0; offset < additions.length; offset += 100) {
@@ -369,10 +412,20 @@ export class TranscriptMemoryWorker {
     }
     return false;
   }
+  private extractLiveAndOutcomeCandidates(event: FoldEvent): ExtractedCandidate[] {
+    if (!this.publishableSource(event) || event.capture.scope.workspace !== this.statusSubject?.workspaceId) return [];
+    const mode = this.options.extractionMode ?? "hybrid";
+    const live = mode === "outcome-grounded" ? [] : extractLiveMemoryCandidates(event);
+    if (mode === "legacy") return live;
+    const blockers = event.capture.scope.space === this.options.spaceId
+      ? this.blockerTracker.observe(extractFailureObservationsFromEvent(event)) : [];
+    return [...live, ...extractOutcomeGroundedEventCandidates(event), ...blockers];
+  }
   /** Unwitnessed candidates remain reviewable; a source label never conveys authority. */
   async promote(_candidates: readonly ExtractedCandidate[]): Promise<number> { return 0; }
   async processLiveEvent(event: FoldEvent): Promise<{ proposed: number; promoted: number }> {
-    await this.enqueueCandidates(extractLiveMemoryCandidates(event), event); return this.drainJobs();
+    await this.jobs();
+    await this.enqueueCandidates(this.extractLiveAndOutcomeCandidates(event), event); return this.drainJobs();
   }
   async promoteSuccessfulTrajectoryEvidence(event: FoldEvent): Promise<{ promoted: number; deferredReason?: string }> {
     const job = await (await this.jobs()).enqueue("verify-trajectory", [event.id, jobDigest(event), "attested-checkpoint-v1"], { event }, this.now());
@@ -432,8 +485,8 @@ export class TranscriptMemoryWorker {
         if (!(await this.options.verifyCapturedEvent!(checkpoint))) throw new JobDisposition("waiting", "trajectory-checkpoint-witness-unavailable");
         const candidates = extractLiveMemoryCandidates(checkpoint).filter((candidate) => this.checkpointInTrajectory(candidate, checkpoint, event, attested)).map((candidate) => ({
           ...candidate, evidence: uniqueEvidence([...candidate.evidence,
-            { eventId: event.id, ...(checkpoint.capture.identity?.repo === undefined ? {} : { projectId: checkpoint.capture.identity.repo }) },
-            { eventId: attested.acceptanceEvent.id, ...(checkpoint.capture.identity?.repo === undefined ? {} : { projectId: checkpoint.capture.identity.repo }) },
+            { eventId: event.id, ...(event.capture.identity?.repo === undefined ? {} : { projectId: event.capture.identity.repo }) },
+            { eventId: attested.acceptanceEvent.id, ...(attested.acceptanceEvent.capture.identity?.repo === undefined ? {} : { projectId: attested.acceptanceEvent.capture.identity.repo }) },
           ]),
         }));
         if (candidates.length > 0) await this.enqueueCandidates(candidates, checkpoint, event);
@@ -526,12 +579,12 @@ export class TranscriptMemoryWorker {
   private episodePolicy(): string {
     return processingDigest({ scheduler: "episode-window-v1", audience: this.options.audience ?? "workspace", every: this.options.episodeEveryEvents ?? 25,
       elapsedMs: this.options.episodeElapsedMs ?? 300_000, capacity: EPISODE_CAPACITY, enabled: this.options.episodeFormation === true,
-      sourceKinds: MEMORY_WORKER_EVENT_KINDS, publication: "content-limited-v1" });
+      sourceKinds: EPISODE_SOURCE_KINDS, publication: "content-limited-v1" });
   }
   /** Episode output is project-scoped workspace content; restricted sources never feed it. */
   private publishableSource(event: FoldEvent): boolean {
     const scope = event.capture?.scope;
-    return (scope?.space === undefined || scope.space === this.options.spaceId) && scope?.creator === undefined;
+    return scope !== undefined && (scope.space === undefined || scope.space === this.options.spaceId) && scope.creator === undefined;
   }
   private canPublishMemory(memory: PersonalMemory): boolean {
     return memory.audience === (this.options.audience ?? "workspace") && memory.spaceId === this.options.spaceId;
@@ -587,6 +640,7 @@ export class TranscriptMemoryWorker {
    */
   async scheduleEvent(event: FoldEvent, ingestionSequence?: string): Promise<number> {
     const jobs = await this.jobs();
+    if (event.capture.scope.workspace !== this.statusSubject?.workspaceId) return 0;
     let queued = 0;
     const admit = async (kind: WorkerJob["kind"], identity: unknown, payload: unknown) => {
       if (await jobs.get(jobs.identify(kind, identity)) !== undefined) return;
@@ -596,13 +650,15 @@ export class TranscriptMemoryWorker {
     if (event.kind === "transcript.run-imported" && this.publishableSource(event)) {
       for (const record of transcriptRecordsFromEvent(event)) if (record.recordType === "run") {
         this.rememberEpisodeRun(record.run);
-        await admit("extract-run", [record.run.id, record.run.artifactId, RULE_EXTRACTOR], { run: record.run, eventId: event.id } satisfies RunPayload);
+        await admit("extract-run", this.runJobKey(record.run), { run: record.run, eventId: event.id, mode: this.options.extractionMode ?? "hybrid" } satisfies RunPayload);
       }
-    } else if (event.kind === "terminal.observation") queued += await this.enqueueCandidates(extractLiveMemoryCandidates(event), event); else if (event.kind === "trajectory.recorded") await admit("verify-trajectory", [event.id, jobDigest(event), "attested-checkpoint-v1"], { event });
+    } else if (event.kind === "terminal.observation" || event.kind === "trajectory.intervention-recorded" || event.kind === "trajectory.outcome-recorded") {
+      queued += await this.enqueueCandidates(this.extractLiveAndOutcomeCandidates(event), event);
+    } else if (event.kind === "trajectory.recorded") await admit("verify-trajectory", [event.id, jobDigest(event), "attested-checkpoint-v1"], { event });
     if (COGNITION_TRIGGER_KINDS.includes(event.kind) && this.options.continuousCognition) await admit("cognition-plan", [event.id], { event });
     if (this.options.episodeFormation === true && ingestionSequence !== undefined) {
       const scheduler = await this.openEpisodeScheduler("0");
-      const restricted = !this.publishableSource(event);
+      const restricted = !isEpisodeSourceKind(event.kind) || !this.publishableSource(event);
       const projectId = restricted ? undefined : await this.episodeProject(event);
       await scheduler.observe(ingestionSequence, projectId === undefined ? undefined : {
         event, projectId, partition: processingDigest({ projectId, workspace: event.capture.scope?.workspace, audience: this.options.audience ?? "workspace" }),
@@ -623,7 +679,7 @@ export class TranscriptMemoryWorker {
       try {
         const event = await this.authorizedSource(id);
         if (await this.episodeProject(event) !== projectId) { problems.push({ eventId: id, reason: "project is unresolved, ambiguous, or different" }); continue; }
-        if (!(MEMORY_WORKER_EVENT_KINDS as readonly string[]).includes(event.kind)) { problems.push({ eventId: id, reason: "event kind is outside the episode source policy" }); continue; }
+        if (!isEpisodeSourceKind(event.kind)) { problems.push({ eventId: id, reason: "event kind is outside the episode source policy" }); continue; }
         sourceBytes += Buffer.byteLength(JSON.stringify(event));
         if (sourceBytes > 8_000_000) throw new TypeError("Chosen episode sources exceed the 8000000-byte queue admission budget; choose smaller explicit sets without omitting any sources");
         events.push(event);
@@ -660,6 +716,7 @@ export class TranscriptMemoryWorker {
     if (window.projectId === undefined || window.sources.length > EPISODE_CAPACITY || window.sources.at(-1)?.eventId !== payload.anchor.id) throw new JobDisposition("blocked", "invalid-episode-job-scope");
     for (const source of window.sources) {
       const current = await this.authorizedSource(source.eventId);
+      if (!isEpisodeSourceKind(current.kind)) throw new JobDisposition("excluded", "event kind is outside the episode source policy");
       if (processingDigest(current) !== source.digest) throw new JobDisposition("waiting", "episode-source-changed-or-unavailable");
     }
     if (payload.episode === undefined) {
@@ -715,7 +772,7 @@ export class TranscriptMemoryWorker {
       if (eventId === undefined) { results.push({ runId: run.id, status: "unavailable" }); continue; }
       if (!queue) { results.push({ runId: run.id, status: "eligible" }); continue; }
       const jobs = await this.jobs();
-      const identity = [run.id, run.artifactId, RULE_EXTRACTOR];
+      const identity = this.runJobKey(run);
       const existing = await jobs.get(jobs.identify("extract-run", identity));
       if (existing === undefined) await this.enqueueRun(run, eventId);
       results.push({ runId: run.id, status: existing === undefined ? "queued" : "existing" });
@@ -762,8 +819,12 @@ export class TranscriptMemoryWorker {
     for (const { event } of entries) this.rememberEvidenceTime(event.id, event.at.t);
     return { runs, eventIds };
   }
+  private runJobKey(run: TranscriptRun) {
+    const legacyKey = [run.id, run.artifactId, RULE_EXTRACTOR];
+    return this.options.extractionMode === "legacy" ? legacyKey : [...legacyKey, OUTCOME_EXTRACTOR, this.options.extractionMode ?? "hybrid"];
+  }
   async enqueueRun(run: TranscriptRun, eventId: string): Promise<void> {
-    await (await this.jobs()).enqueue("extract-run", [run.id, run.artifactId, RULE_EXTRACTOR], { run, eventId } satisfies RunPayload, this.now());
+    await (await this.jobs()).enqueue("extract-run", this.runJobKey(run), { run, eventId, mode: this.options.extractionMode ?? "hybrid" } satisfies RunPayload, this.now());
   }
   async processRun(run: TranscriptRun, runEventId: string, write: boolean): Promise<RunExtraction & { proposed: number }> {
     if (!write) return { ...await this.extractRun(run, runEventId), proposed: 0 };
@@ -783,31 +844,53 @@ export class TranscriptMemoryWorker {
     let proposed = 0, promoted = 0;
     for (const kind of ["extract-run", "extract-turn", "verify-trajectory", "propose"] as const) {
       const pending = (await jobs.active()).filter((job) => job.kind === kind && job.state !== "blocked" && job.nextAttemptAt <= this.now()).slice(0, this.options.maxCandidatesPerRun ?? 25);
+      // Keep at most one verified run in this dispatch batch. A later drain or retry reads it afresh.
+      let verifiedTurns: { key: string; turns: Map<string, VaultMessage[]> } | undefined;
       for (const job of pending) {
         if (this.closing) break;
         try {
           if (kind === "extract-run") {
-            const { run, eventId } = job.payload as RunPayload;
-            const detail = await this.options.client.transcriptRun(run.id);
-            if (detail === undefined) throw new JobDisposition("waiting", "canonical-artifact-metadata-unavailable");
-            const result = await readVaultEvidence(this.options.vaultRoot, run, { artifact: detail.artifact,
-              canonicalTurns: detail.chunks.flatMap(({ turns }) => turns),
-              ...(this.options.vaultEncryptionKey === undefined ? {} : { encryptionKey: this.options.vaultEncryptionKey }) });
-            if (result.status !== "ready") {
-              if (result.status === "retry") throw new Error(result.reason);
-              throw new JobDisposition(result.status, result.reason);
+            const { run, eventId, mode = "legacy" } = job.payload as RunPayload;
+            const result = await this.requireRunEvidence(run, eventId);
+            const { detail } = result;
+            if (mode !== "legacy") {
+              await this.enqueueCandidates(extractOutcomeGroundedTranscriptCandidates(run, eventId, result.messages));
             }
-            const turns = new Map<string, VaultMessage[]>();
-            for (const message of result.messages) { const messages = turns.get(message.turnId) ?? []; messages.push(message); turns.set(message.turnId, messages); }
-            for (const turn of detail.chunks.flatMap(({ turns }) => turns)) if (!turns.has(turn.id)) turns.set(turn.id, []);
-            for (const [turnId, messages] of turns) await jobs.enqueue("extract-turn", [run.artifactId, run.id, turnId, detail.artifact.parser, RULE_EXTRACTOR], { run, eventId, messages } satisfies TurnPayload, this.now());
+            if (mode !== "outcome-grounded") {
+              for (const { turns } of detail.chunks) for (const { id: turnId } of turns) {
+                await jobs.enqueue("extract-turn", [run.artifactId, run.id, turnId, detail.artifact.parser, RULE_EXTRACTOR], { run, eventId, turnId } satisfies TurnPayload, this.now());
+              }
+            }
+            // A recurrence lookup may retry after independent proposals and turns are durable.
+            if (mode !== "legacy" && this.options.spaceId === undefined && result.messages.some((message) => message.role === "tool" && message.result === "failure")) {
+              const origins = await this.options.client.transcriptEvidenceOrigins([{ eventId, runId: run.id }]);
+              const origin = origins.length === 1 ? origins[0] : undefined;
+              if (origin?.verified && origin.reference.eventId === eventId && origin.reference.runId === run.id && origin.reference.turnId === undefined) {
+                const observations = extractFailureObservationsFromTranscript(run, eventId, result.messages, origin.independenceKey);
+                await this.enqueueCandidates(this.blockerTracker.observe(observations));
+              }
+            }
             await jobs.put({ ...job, payload: { ...job.payload as RunPayload, coverage: result.coverage }, updatedAt: this.now() });
           } else if (kind === "extract-turn") {
-            const { run, eventId, messages } = job.payload as TurnPayload; await this.enqueueCandidates(extractMemoryCandidates(run, eventId, messages));
+            const payload = job.payload as TurnPayload;
+            const { run, eventId } = payload;
+            const key = processingDigest([eventId, run]);
+            if ("messages" in payload || verifiedTurns?.key !== key) {
+              verifiedTurns = { key, turns: await this.readRunTurns(run, eventId) };
+            }
+            // Old jobs stored one turn's messages. Use only their locator and extract from current evidence.
+            const turnId = "turnId" in payload ? payload.turnId : payload.messages[0]?.turnId;
+            if ((turnId !== undefined && !verifiedTurns.turns.has(turnId)) ||
+              ("messages" in payload && payload.messages.some((message) => message.turnId !== turnId))) {
+              throw new JobDisposition("excluded", "turn-identity-mismatch");
+            }
+            const messages = turnId === undefined ? [] : verifiedTurns.turns.get(turnId)!;
+            await this.enqueueCandidates(extractMemoryCandidates(run, eventId, messages, this.options.maxCandidatesPerRun ?? 25, { mode: "legacy" }));
           } else if (kind === "verify-trajectory") await this.queueTrajectoryCheckpoints((job.payload as { event: FoldEvent }).event);
           else { const result = await this.applyProposal(job); proposed += result.proposed; promoted += result.promoted; }
           await jobs.put({ ...(await jobs.get(job.id))!, state: "completed", updatedAt: this.now() });
         } catch (error) {
+          verifiedTurns = undefined;
           await this.failJob(job, error);
         } finally { this.sourceOrigins.clear(); }
       }
