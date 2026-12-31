@@ -128,6 +128,8 @@ export function parseCaptureConfig(value: unknown): CaptureConfig {
     anonymizationPolicy,
     repositoryCapture,
     ...(anonymizationKeyPath === undefined ? {} : { anonymizationKeyPath }),
+    ...(input.hookVaultRetentionDays === undefined ? {} : { hookVaultRetentionDays: nonNegativeInteger(input.hookVaultRetentionDays, "hookVaultRetentionDays") }),
+    ...(input.hookVaultMaxBytes === undefined ? {} : { hookVaultMaxBytes: nonNegativeInteger(input.hookVaultMaxBytes, "hookVaultMaxBytes") }),
   };
 }
 

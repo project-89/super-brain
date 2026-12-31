@@ -1208,14 +1208,18 @@ export class CaptureEngine {
         id: this.privacy.alias("reasoning-record", item.id),
         text: this.privacy.text(item.text),
       }));
+      if (delta.reasoningRecords.length === 0 && summaries.length === 0) {
+        if (delta.cursor <= previousCursor) break;
+        continue;
+      }
       const reasoningArtifact = await this.vault.store(session.source, {
         hook_event_name: "TranscriptDelta",
         session_id: session.sessionId,
         transcript_path: session.transcriptPath,
         start_cursor: delta.startCursor,
         end_cursor: delta.cursor,
-        record_count: delta.records.length,
-        records: delta.records,
+        record_count: delta.reasoningRecords.length,
+        records: delta.reasoningRecords,
         summaries,
       }, artifact.eventTime + nextIndex, {
         ...(artifact.receiptId === undefined ? {} : { receiptId: artifact.receiptId }),

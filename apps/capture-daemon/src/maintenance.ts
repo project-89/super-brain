@@ -139,6 +139,58 @@ export async function verifyCaptureExport(destinationInput: string): Promise<Cap
   return manifest;
 }
 
+export const DEFAULT_HOOK_VAULT_RETENTION_DAYS = 14;
+export const DEFAULT_HOOK_VAULT_MAX_BYTES = 512 * 1024 * 1024;
+
+export async function enforceHookVaultRetention(
+  config: CaptureConfig,
+  nowMs = Date.now(),
+): Promise<{ readonly deleted: number; readonly bytesFreed: number; readonly remainingBytes: number }> {
+  const retentionDays = config.hookVaultRetentionDays ?? DEFAULT_HOOK_VAULT_RETENTION_DAYS;
+  const maxBytes = config.hookVaultMaxBytes ?? DEFAULT_HOOK_VAULT_MAX_BYTES;
+  const beforeMs = retentionDays > 0 ? nowMs - retentionDays * 86_400_000 : Number.NEGATIVE_INFINITY;
+  const files = await filesUnder(join(config.vaultRoot, "hooks"));
+  let deleted = 0;
+  let bytesFreed = 0;
+  const survivors: { path: string; size: number; mtimeMs: number }[] = [];
+  for (const path of files) {
+    let metadata;
+    try {
+      metadata = await stat(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    if (retentionDays > 0 && metadata.mtimeMs < beforeMs) {
+      try {
+        await unlink(path);
+        deleted += 1;
+        bytesFreed += metadata.size;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      continue;
+    }
+    survivors.push({ path, size: metadata.size, mtimeMs: metadata.mtimeMs });
+  }
+  let remainingBytes = survivors.reduce((total, item) => total + item.size, 0);
+  if (maxBytes > 0 && remainingBytes > maxBytes) {
+    survivors.sort((left, right) => left.mtimeMs - right.mtimeMs || left.path.localeCompare(right.path));
+    for (const item of survivors) {
+      if (remainingBytes <= maxBytes) break;
+      try {
+        await unlink(item.path);
+        deleted += 1;
+        bytesFreed += item.size;
+        remainingBytes -= item.size;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+  }
+  return { deleted, bytesFreed, remainingBytes };
+}
+
 export async function pruneHookArtifacts(
   config: CaptureConfig,
   beforeMs: number,

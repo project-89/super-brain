@@ -900,6 +900,9 @@ function relayFailurePath(stateRoot: string): string {
   return join(stateRoot, "relay-errors.jsonl");
 }
 
+const RELAY_ERROR_LOG_MAX_BYTES = 2 * 1024 * 1024;
+const RELAY_ERROR_LOG_KEEP_LINES = 500;
+
 export async function recordRelayFailure(
   stateRoot: string,
   source: HookSource,
@@ -916,6 +919,25 @@ export async function recordRelayFailure(
   } finally {
     await file.close();
     await chmod(path, 0o600).catch(() => undefined);
+  }
+  const metadata = await stat(path).catch(() => undefined);
+  if (metadata !== undefined && metadata.size > RELAY_ERROR_LOG_MAX_BYTES) {
+    const content = await readFile(path, "utf8");
+    const lines = content.split("\n").filter((line) => line.trim().length > 0);
+    const trimmed = `${lines.slice(-RELAY_ERROR_LOG_KEEP_LINES).join("\n")}\n`;
+    const temporary = `${path}.${process.pid}.tmp`;
+    const out = await open(temporary, "w", 0o600);
+    try {
+      await out.writeFile(trimmed, "utf8");
+      await out.sync();
+      await out.close();
+      await rename(temporary, path);
+      await chmod(path, 0o600).catch(() => undefined);
+    } catch (trimError) {
+      await out.close().catch(() => undefined);
+      await unlink(temporary).catch(() => undefined);
+      throw trimError;
+    }
   }
 
     });

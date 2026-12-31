@@ -13,6 +13,7 @@ export interface ExposedReasoningDelta {
   readonly startCursor: number;
   readonly cursor: number;
   readonly records: readonly unknown[];
+  readonly reasoningRecords: readonly unknown[];
   readonly items: readonly ExposedReasoningItem[];
   readonly malformedRecords?: number;
 }
@@ -71,6 +72,25 @@ function itemFor(parsed: unknown, source: HookSource, offset: number): ExposedRe
   return { id, text };
 }
 
+function isReasoningRecord(parsed: unknown, source: HookSource, item: ExposedReasoningItem | undefined): boolean {
+  if (item !== undefined) return true;
+  const record = object(parsed);
+  if (record === undefined) return false;
+  if (source === "codex") {
+    const payload = object(record.payload);
+    return (record.type === "response_item" && payload?.type === "reasoning") ||
+      (record.type === "event_msg" && typeof payload?.type === "string" && payload.type.includes("reasoning"));
+  }
+  if (source === "claude-code" && record.type === "assistant") {
+    const blocks = object(record.message)?.content;
+    return Array.isArray(blocks) && blocks.some((block) => {
+      const type = object(block)?.type;
+      return type === "thinking" || type === "redacted_thinking";
+    });
+  }
+  return false;
+}
+
 export async function readExposedReasoningDelta(
   path: string,
   source: HookSource,
@@ -82,18 +102,19 @@ export async function readExposedReasoningDelta(
     size = (await stat(path)).size;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return { startCursor: cursorInput, cursor: cursorInput, records: [], items: [] };
+      return { startCursor: cursorInput, cursor: cursorInput, records: [], reasoningRecords: [], items: [] };
     }
     throw error;
   }
   const start = cursorInput > size ? 0 : Math.max(0, cursorInput);
-  if (start === size) return { startCursor: start, cursor: start, records: [], items: [] };
+  if (start === size) return { startCursor: start, cursor: start, records: [], reasoningRecords: [], items: [] };
   const maxBytes = options.maxBytes ?? Number.POSITIVE_INFINITY;
   if (!(maxBytes > 0)) throw new TypeError("reasoning delta maxBytes must be positive");
   const end = Number.isFinite(maxBytes) ? Math.min(size - 1, start + Math.floor(maxBytes) - 1) : undefined;
   let carry = Buffer.alloc(0);
   let consumed = 0;
   const records: unknown[] = [];
+  const reasoningRecords: unknown[] = [];
   const items: ExposedReasoningItem[] = [];
   let malformedRecords = 0;
   for await (const chunk of createReadStream(path, { start, ...(end === undefined ? {} : { end }) })) {
@@ -109,6 +130,7 @@ export async function readExposedReasoningDelta(
           records.push(parsed);
           const item = itemFor(parsed, source, lineOffset);
           if (item !== undefined) items.push(item);
+          if (isReasoningRecord(parsed, source, item)) reasoningRecords.push(parsed);
         } catch {
           malformedRecords += 1;
           // A malformed complete producer record is skipped without losing the
@@ -120,5 +142,5 @@ export async function readExposedReasoningDelta(
     consumed += lineStart;
     carry = input.subarray(lineStart);
   }
-  return { startCursor: start, cursor: start + consumed, records, items, ...(malformedRecords === 0 ? {} : { malformedRecords }) };
+  return { startCursor: start, cursor: start + consumed, records, reasoningRecords, items, ...(malformedRecords === 0 ? {} : { malformedRecords }) };
 }

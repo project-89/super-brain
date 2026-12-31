@@ -42,6 +42,8 @@ export interface CaptureConfig {
   readonly anonymizationPolicy: AnonymizationPolicy;
   readonly anonymizationKeyPath?: string;
   readonly repositoryCapture?: RepositoryCapturePolicy;
+  readonly hookVaultRetentionDays?: number;
+  readonly hookVaultMaxBytes?: number;
 }
 
 export interface CapturePolicySettings {

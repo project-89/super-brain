@@ -4,12 +4,15 @@ import { createReadStream } from "node:fs";
 import { chmod, link, mkdir, open, readFile, stat, unlink } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { gunzipSync, gzipSync } from "node:zlib";
 
 const ENVELOPE_MARKER = "$superBrainEncrypted";
+const GZIP_MIN_BYTES = 256;
 
 interface EncryptedEnvelope {
   readonly $superBrainEncrypted: 1;
   readonly algorithm: "aes-256-gcm";
+  readonly compression?: "gzip";
   readonly iv: string;
   readonly tag: string;
   readonly ciphertext: string;
@@ -72,12 +75,17 @@ export async function ensureVaultKey(pathInput: string): Promise<{ readonly path
 
 export function encryptVaultLine(plaintext: string, key: Uint8Array): string {
   if (key.byteLength !== 32) throw new TypeError("vault key must contain exactly 32 bytes");
+  const raw = Buffer.from(plaintext, "utf8");
+  const compressed = raw.byteLength >= GZIP_MIN_BYTES ? gzipSync(raw) : undefined;
+  const useGzip = compressed !== undefined && compressed.byteLength < raw.byteLength;
+  const payload = useGzip ? compressed : raw;
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key, iv);
-  const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const ciphertext = Buffer.concat([cipher.update(payload), cipher.final()]);
   const envelope: EncryptedEnvelope = {
     [ENVELOPE_MARKER]: 1,
     algorithm: "aes-256-gcm",
+    ...(useGzip ? { compression: "gzip" as const } : {}),
     iv: iv.toString("base64"),
     tag: cipher.getAuthTag().toString("base64"),
     ciphertext: ciphertext.toString("base64"),
@@ -100,6 +108,7 @@ export function decryptVaultLine(line: string, key?: Uint8Array): string {
   const envelope = parsed as Partial<EncryptedEnvelope>;
   if (
     envelope.$superBrainEncrypted !== 1 || envelope.algorithm !== "aes-256-gcm" ||
+    (envelope.compression !== undefined && envelope.compression !== "gzip") ||
     typeof envelope.iv !== "string" || typeof envelope.tag !== "string" || typeof envelope.ciphertext !== "string"
   ) throw new Error("encrypted vault envelope is invalid");
   const iv = Buffer.from(envelope.iv, "base64");
@@ -110,10 +119,11 @@ export function decryptVaultLine(line: string, key?: Uint8Array): string {
   try {
     const decipher = createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAuthTag(tag);
-    return Buffer.concat([
+    const decrypted = Buffer.concat([
       decipher.update(Buffer.from(envelope.ciphertext, "base64")),
       decipher.final(),
-    ]).toString("utf8");
+    ]);
+    return (envelope.compression === "gzip" ? gunzipSync(decrypted) : decrypted).toString("utf8");
   } catch {
     throw new Error("encrypted vault content failed authentication");
   }

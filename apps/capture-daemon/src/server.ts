@@ -6,6 +6,7 @@ import { normalizeHookEvidence } from "./evidence.js";
 import { CaptureReceiptQueue, HookOutbox, receiptEncryptionKey } from "./receipts.js";
 import { CaptureEngine } from "./capture.js";
 import type { DeliverySnapshot } from "./delivery.js";
+import { enforceHookVaultRetention } from "./maintenance.js";
 import { DurableSpool, readHookVaultArtifact, readRelayFailureSummary } from "./storage.js";
 import { readTranscriptArtifactPage, type TranscriptVaultSource } from "./transcript-vault.js";
 import type { CaptureConfig, CapturePolicyPatch, CapturePolicySettings, HookSource } from "./types.js";
@@ -92,6 +93,8 @@ export class CaptureHttpServer {
   private receipts?: CaptureReceiptQueue;
   private outbox?: HookOutbox;
   private receiptTimer?: ReturnType<typeof setInterval>;
+  private retentionTimer?: ReturnType<typeof setInterval> | undefined;
+  private initialRetentionTimer?: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
     private readonly config: CaptureConfig,
@@ -110,6 +113,13 @@ export class CaptureHttpServer {
     await this.receipts.initialize();
     this.receipts.start();
     this.receiptTimer = setInterval(() => this.receipts?.start(), 1_000);
+    this.initialRetentionTimer = setTimeout(() => {
+      this.initialRetentionTimer = undefined;
+      void enforceHookVaultRetention(this.config).catch(() => undefined);
+    }, 0);
+    this.initialRetentionTimer.unref();
+    this.retentionTimer = setInterval(() => void enforceHookVaultRetention(this.config).catch(() => undefined), 3_600_000);
+    this.retentionTimer.unref();
     this.server = createServer((request, response) => void this.handle(request, response));
     await new Promise<void>((resolve, reject) => {
       this.server!.once("error", reject);
@@ -127,6 +137,8 @@ export class CaptureHttpServer {
 
   async close(): Promise<void> {
     if (this.receiptTimer !== undefined) clearInterval(this.receiptTimer);
+    if (this.initialRetentionTimer !== undefined) clearTimeout(this.initialRetentionTimer);
+    if (this.retentionTimer !== undefined) clearInterval(this.retentionTimer);
     await this.receipts?.idle();
     const server = this.server;
     this.server = undefined;
