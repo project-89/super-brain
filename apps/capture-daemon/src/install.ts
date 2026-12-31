@@ -215,7 +215,7 @@ export function captureLaunchAgentPlist(options: {
 <key>ProgramArguments</key><array><string>${xml(process.execPath)}</string><string>${xml(options.executable)}</string><string>run</string><string>--config</string><string>${xml(options.configPath)}</string></array>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
 <key>ProcessType</key><string>Background</string>
-<key>ThrottleInterval</key><integer>5</integer>
+<key>ThrottleInterval</key><integer>30</integer>
 <key>StandardOutPath</key><string>${xml(join(options.stateRoot, "daemon.log"))}</string>
 <key>StandardErrorPath</key><string>${xml(join(options.stateRoot, "daemon.error.log"))}</string>
 </dict></plist>\n`;

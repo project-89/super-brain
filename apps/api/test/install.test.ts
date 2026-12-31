@@ -14,6 +14,7 @@ describe("API service installation", () => {
       stateRoot: "/state/api",
     });
     expect(plist).toContain("com.super-brain.api");
+    expect(plist).toContain("<key>ThrottleInterval</key><integer>30</integer>");
     expect(plist).toContain("<string>serve</string>");
     expect(plist).toContain("a&amp;b");
     expect(plist).toContain("/state/api/service.error.log");

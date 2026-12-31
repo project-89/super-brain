@@ -13,7 +13,7 @@ describe("capture launch agent", () => {
     expect(plist).toContain("<key>RunAtLoad</key><true/>");
     expect(plist).toContain("<key>KeepAlive</key><true/>");
     expect(plist).toContain("<key>ProcessType</key><string>Background</string>");
-    expect(plist).toContain("<key>ThrottleInterval</key><integer>5</integer>");
+    expect(plist).toContain("<key>ThrottleInterval</key><integer>30</integer>");
     expect(plist).toContain("/workspace/capture/main.js");
     expect(plist).toContain("/home/user/.config/super-brain/capture.json");
   });

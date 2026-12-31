@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { open, rename, stat, unlink } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
 import { HookOutbox, deliverOccurrence, receiptEncryptionKey, type HookOccurrence } from "./receipts.js";
@@ -70,7 +72,33 @@ async function relay(args: readonly string[], path = "/hook"): Promise<void> {
   }
 }
 
+async function truncateOversizedErrorLog(path: string, maxBytes = 10 * 1024 * 1024, keepBytes = 64 * 1024): Promise<void> {
+  const size = await stat(path).then((m) => m.size, () => 0);
+  if (size <= maxBytes) return;
+  const reader = await open(path, "r");
+  let tail: Buffer;
+  try {
+    const readLength = Math.min(size, keepBytes);
+    tail = Buffer.alloc(readLength);
+    await reader.read(tail, 0, readLength, size - readLength);
+  } finally {
+    await reader.close();
+  }
+  const temporary = join(dirname(path), `.trim-${process.pid}-${Date.now()}.tmp`);
+  const writer = await open(temporary, "w", 0o600);
+  try {
+    await writer.writeFile(tail);
+    await writer.sync();
+    await writer.close();
+    await rename(temporary, path);
+  } catch {
+    await writer.close().catch(() => undefined);
+    await unlink(temporary).catch(() => undefined);
+  }
+}
+
 async function run(args: readonly string[]): Promise<void> {
+  await truncateOversizedErrorLog(join(homedir(), ".local", "state", "super-brain", "capture", "daemon.error.log"));
   const path = configPath(args);
   const config = await readCaptureConfig(path);
   const vaultEncryptionKey = config.vaultKeyPath === undefined ? undefined : await readVaultKey(config.vaultKeyPath);

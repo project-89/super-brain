@@ -26,8 +26,10 @@ import {
 import { createApiServer } from "./server.js";
 import { HttpMemoryEmbeddingProvider } from "./embeddings.js";
 import { installApiLaunchAgent } from "./install.js";
+import { homedir } from "node:os";
 import { loadEnvironmentSecretFiles, postgresStartupPolicy } from "./environment.js";
 import { ApiOperations, BoundedDependencyProbe } from "./operations.js";
+import { retryTransientStartup, truncateOversizedLog } from "./startup-retry.js";
 
 function portFromEnvironment(value: string | undefined): number {
   const port = value === undefined ? 3000 : Number(value);
@@ -264,19 +266,43 @@ async function main(): Promise<void> {
   }, 3_000, 2_000) }, { captureWorker: undefined, memoryWorker: undefined, recentBackup: undefined },
     postgresOperations === undefined ? undefined : (tenant) => postgresOperations.consumerLag(tenant));
   let server: ReturnType<typeof createApiServer>;
+  const startupShutdown = new AbortController();
+  const abortStartup = () => startupShutdown.abort();
+  if (command === "serve") {
+    await truncateOversizedLog(join(homedir(), ".local", "state", "super-brain", "api", "service.error.log"));
+    process.once("SIGINT", abortStartup);
+    process.once("SIGTERM", abortStartup);
+  }
   try {
-    await Promise.all([registry.open(), tenantAdministration?.open(), vectorRanker?.open()]);
-    if (tenantAdministration !== undefined && startup.seedMemberships) {
-      await tenantAdministration.replaceStaticMemberships(directory?.configuredMemberships() ?? []);
-      if (clerkConfiguration !== undefined) {
-        await tenantAdministration.replaceExternalIdentityBindings(
-          "clerk",
-          clerkConfiguration.organizations,
-          clerkConfiguration.principals,
-        );
-        await tenantAdministration.replaceProviderMemberships("clerk", clerkConfiguration.memberships);
+    const openDependencies = async () => {
+      await Promise.all([registry.open(), tenantAdministration?.open(), vectorRanker?.open()]);
+      if (tenantAdministration !== undefined && startup.seedMemberships) {
+        await tenantAdministration.replaceStaticMemberships(directory?.configuredMemberships() ?? []);
+        if (clerkConfiguration !== undefined) {
+          await tenantAdministration.replaceExternalIdentityBindings(
+            "clerk",
+            clerkConfiguration.organizations,
+            clerkConfiguration.principals,
+          );
+          await tenantAdministration.replaceProviderMemberships("clerk", clerkConfiguration.memberships);
+        }
       }
+    };
+    if (command === "serve") {
+      const opened = await retryTransientStartup(async () => {
+        await openDependencies();
+        return true;
+      }, { signal: startupShutdown.signal });
+      if (opened === undefined) {
+        operations.close();
+        await Promise.all([registry.close(), vectorRanker?.close(), tenantAdministration?.close(), postgresOperations?.close()]);
+        return;
+      }
+    } else {
+      await openDependencies();
     }
+    process.removeListener("SIGINT", abortStartup);
+    process.removeListener("SIGTERM", abortStartup);
     if (command !== "serve") {
       const runtimeRole = process.env.FOLD_RUNTIME_ROLE;
       if (runtimeRole !== undefined) await grantPostgresRuntimePrivileges({ connectionString: databaseUrl!, schema, runtimeRole,
@@ -312,6 +338,8 @@ async function main(): Promise<void> {
       server.listen(port, host, resolve);
     });
   } catch (error) {
+    process.removeListener("SIGINT", abortStartup);
+    process.removeListener("SIGTERM", abortStartup);
     operations.close();
     await Promise.all([registry.close(), vectorRanker?.close(), tenantAdministration?.close(), postgresOperations?.close()]);
     throw error;

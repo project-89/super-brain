@@ -82,6 +82,7 @@ export function apiLaunchAgentPlist(options: {
 <key>EnvironmentVariables</key><dict>${variables}</dict>
 <key>WorkingDirectory</key><string>${xml(options.workingDirectory)}</string>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+<key>ThrottleInterval</key><integer>30</integer>
 <key>StandardOutPath</key><string>${xml(join(options.stateRoot, "service.log"))}</string>
 <key>StandardErrorPath</key><string>${xml(join(options.stateRoot, "service.error.log"))}</string>
 </dict></plist>\n`;

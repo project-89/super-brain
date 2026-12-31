@@ -16,6 +16,7 @@ describe("memory worker service installation", () => {
       replayAll: false,
     });
     expect(plist).toContain("com.super-brain.memory-worker");
+    expect(plist).toContain("<key>ThrottleInterval</key><integer>30</integer>");
     expect(plist).toContain("<string>watch</string>");
     expect(plist).toContain("<string>--auto-promote</string>");
     expect(plist).not.toContain("<string>--replay-all</string>");

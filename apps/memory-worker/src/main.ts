@@ -12,6 +12,7 @@ import { migrateWorkerCursor, resetWorkerCursor } from "./cursor-migration.js";
 
 import { installMemoryWorkerLaunchAgent } from "./install.js";
 import { TranscriptMemoryWorker } from "./worker.js";
+import { truncateOversizedLog, watchWithBackoff } from "./watch-retry.js";
 import type { ExtractedCandidate } from "./types.js";
 
 const args = process.argv.slice(2).filter((argument) => argument !== "--");
@@ -167,14 +168,17 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "watch") {
+    await truncateOversizedLog(join(homedir(), ".local", "state", "super-brain", "memory-worker", "service.error.log"));
     const shutdown = new AbortController();
     const stop = () => shutdown.abort();
     process.once("SIGINT", stop); process.once("SIGTERM", stop);
-    try { await worker.watch({
-      signal: shutdown.signal,
-      consumerId,
-      ...(args.includes("--replay-all") ? { replay: "all" } : {}),
-    }); } finally { process.removeListener("SIGINT", stop); process.removeListener("SIGTERM", stop); await worker.close(); }
+    try {
+      await watchWithBackoff(() => worker.watch({
+        signal: shutdown.signal,
+        consumerId,
+        ...(args.includes("--replay-all") ? { replay: "all" } : {}),
+      }), { signal: shutdown.signal });
+    } finally { process.removeListener("SIGINT", stop); process.removeListener("SIGTERM", stop); await worker.close(); }
     return;
   }
 

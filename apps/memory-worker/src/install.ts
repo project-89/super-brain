@@ -69,7 +69,7 @@ export function memoryWorkerLaunchAgentPlist(options: {
 <key>ProgramArguments</key><array>${argumentsXml}</array>
 <key>EnvironmentVariables</key><dict>${variables}</dict>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
-<key>ThrottleInterval</key><integer>5</integer>
+<key>ThrottleInterval</key><integer>30</integer>
 <key>StandardOutPath</key><string>${xml(join(options.stateRoot, "service.log"))}</string>
 <key>StandardErrorPath</key><string>${xml(join(options.stateRoot, "service.error.log"))}</string>
 </dict></plist>\n`;
